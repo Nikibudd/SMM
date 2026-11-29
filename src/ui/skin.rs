@@ -93,7 +93,7 @@ impl Skin {
 }
 
 /// A PNG as RGBA.
-fn decode_png(bytes: &[u8]) -> Option<ColorImage> {
+pub fn decode_png(bytes: &[u8]) -> Option<ColorImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -280,4 +280,88 @@ pub fn paint_background(ui: &Ui, skin: &Skin, rect: Rect) {
         painter.image(tex.id(), rect, uv, Color32::WHITE);
         painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(110));
     }
+}
+
+/// A red button for destructive actions.
+pub fn danger_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    let fill = if hot { DANGER } else { Color32::from_rgb(0x8E, 0x34, 0x2B) };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+    paint_centered(ui, rect, spaced(text, (size.y * 0.36).min(15.0), 1.0, TEXT));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// An on/off switch (for a mod inside a profile).
+pub fn switch(ui: &mut Ui, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
+    let hot = resp.hovered();
+    let track = if on { ACCENT } else if hot { DIM } else { Color32::from_rgb(0x3A, 0x3B, 0x3F) };
+    ui.painter().rect_filled(rect, CornerRadius::same(12), track);
+    let x = if on { rect.right() - 12.0 } else { rect.left() + 12.0 };
+    ui.painter().circle_filled(pos2(x, rect.center().y), 8.0, if on { ON_ACCENT } else { TEXT });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// A search field with a hint.
+pub fn search_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).margin(vec2(12.0, 9.0)))
+}
+
+/// A page tab with an accent underline when active.
+pub fn tab(ui: &mut Ui, text: &str, active: bool) -> Response {
+    let job = spaced(text, 15.0, 2.0, if active { ACCENT } else { MUTED });
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(8.0, 18.0), Sense::click());
+    let color = if active { ACCENT } else if resp.hovered() { TEXT } else { MUTED };
+    ui.painter().galley(pos2(rect.left() + 4.0, rect.top() + 4.0), galley, color);
+    if active {
+        let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), rect.right_bottom());
+        ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Small icons drawn with shapes (the game's font has no symbol glyphs).
+#[derive(Clone, Copy)]
+pub enum Glyph {
+    Close,
+    Dots,
+}
+
+/// A small square icon button.
+pub fn icon_button(ui: &mut Ui, glyph: Glyph, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), ROW_HOVER);
+    }
+    let color = if resp.hovered() { TEXT } else { MUTED };
+    let c = rect.center();
+    match glyph {
+        Glyph::Close => {
+            let s = 6.0;
+            let stroke = Stroke::new(2.0, color);
+            ui.painter().line_segment([c + vec2(-s, -s), c + vec2(s, s)], stroke);
+            ui.painter().line_segment([c + vec2(-s, s), c + vec2(s, -s)], stroke);
+        }
+        Glyph::Dots => {
+            for dx in [-7.0, 0.0, 7.0] {
+                ui.painter().circle_filled(c + vec2(dx, 0.0), 2.2, color);
+            }
+        }
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// Header-style text shortened with "..." until it fits `max_w`.
+pub fn fitted(ui: &Ui, text: &str, size: f32, spacing: f32, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut galley = ui.painter().layout_job(spaced(text, size, spacing, color));
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while galley.size().x > max_w && n > 1 {
+        n -= 1;
+        let short: String = chars[..n].iter().collect::<String>().trim_end().to_owned() + "...";
+        galley = ui.painter().layout_job(spaced(&short, size, spacing, color));
+    }
+    galley
 }

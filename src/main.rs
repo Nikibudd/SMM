@@ -15,6 +15,7 @@ mod game;
 mod icon;
 mod instance;
 mod launch;
+mod library;
 mod mods;
 mod profile;
 #[cfg(test)]

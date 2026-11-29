@@ -3,10 +3,11 @@
 //! ```text
 //! smm status                       game folder, build, data folder, Steam
 //! smm mods                         installed mods
-//! smm profiles                     profiles and their enabled mods
+//! smm import <zip or folder>       install a mod into the library
+//! smm profiles                     profiles and their mods
 //! smm new <profile>                create an empty profile
-//! smm enable <profile> <mod>...    enable mods (at the end of the load order)
-//! smm disable <profile> <mod>...   disable mods
+//! smm enable <profile> <mod>...    add mods / switch them on
+//! smm disable <profile> <mod>...   switch mods off (they stay in the profile)
 //! smm build <profile>              build or update the profile's instance
 //! smm launch <profile>             build it and start Scrap Mechanic from it
 //! ```
@@ -19,6 +20,7 @@ use anyhow::{bail, Result};
 const USAGE: &str = "Usage:
   smm status
   smm mods
+  smm import <zip or folder>
   smm profiles
   smm new <profile>
   smm enable <profile> <mod>...
@@ -31,6 +33,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let arg = |i: usize| args.get(i).map(String::as_str);
     match (arg(0), arg(1)) {
         (Some("status"), None) => status(&dirs),
+        (Some("import"), Some(path)) if args.len() == 2 => {
+            let got = crate::library::import(&dirs, std::path::Path::new(path), true)?;
+            println!("{} {} ({})", if got.replaced { "Updated" } else { "Installed" }, got.name, got.id);
+            Ok(())
+        }
         (Some("mods"), None) => {
             let mods = mods::list(&dirs.mods())?;
             if mods.is_empty() {
@@ -49,7 +56,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             for name in names {
                 let p = Profile::load(&dirs.profiles(), &name)?;
-                println!("{name}: {}", if p.mods.is_empty() { "no mods".into() } else { p.mods.join(", ") });
+                println!("{name}: {}", summary(&p));
             }
             Ok(())
         }
@@ -77,7 +84,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
             }
             p.save(&dirs.profiles())?;
-            println!("{name}: {}", if p.mods.is_empty() { "no mods".into() } else { p.mods.join(", ") });
+            println!("{name}: {}", summary(&p));
             Ok(())
         }
         (Some(cmd @ ("build" | "launch")), Some(name)) if args.len() == 2 => {
@@ -126,4 +133,14 @@ fn status(dirs: &Dirs) -> Result<()> {
     println!("Steam:    {}", if game::process_running("steam.exe") { "running" } else { "not running" });
     println!("Game running: {}", if game::process_running("ScrapMechanic.exe") { "yes" } else { "no" });
     Ok(())
+}
+
+/// "a, b (off), c" or "no mods".
+fn summary(p: &Profile) -> String {
+    if p.mods.is_empty() {
+        return "no mods".into();
+    }
+    let names: Vec<String> =
+        p.mods.iter().map(|m| if p.is_enabled(m) { m.clone() } else { format!("{m} (off)") }).collect();
+    names.join(", ")
 }
