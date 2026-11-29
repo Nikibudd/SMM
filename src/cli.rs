@@ -101,6 +101,9 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("Copied {} cache files", report.cache_copied);
             }
             println!("{} files from mods", report.overrides);
+            if report.bundle_reset && report.overrides > 0 {
+                println!("Mod files changed: the next start re-reads scripts and text (takes a bit longer once)");
+            }
             for (rel, ids) in &report.conflicts {
                 println!("Conflict: {} is changed by {} ({} wins)", rel.display(), ids.join(", "), ids.last().unwrap());
             }

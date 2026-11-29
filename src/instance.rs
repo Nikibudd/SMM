@@ -5,9 +5,15 @@
 //! - Nothing is ever written inside the game folder ([`Guard`]).
 //! - A hardlinked file is never written to: it is deleted and replaced by a
 //!   new file, so the original keeps its data.
-//! - `Cache` is a junction to SMM's own complete copy of the game's Cache
-//!   (the game writes into it, and starting it with an incomplete Cache
-//!   makes Steam "repair" the real install). `Logs` is an empty real folder.
+//! - `Cache` is a real folder whose big subfolders (Shaders, Textures, ...)
+//!   are junctions to SMM's own complete copy of the game's Cache (the game
+//!   writes into it, and starting it with an incomplete Cache makes Steam
+//!   "repair" the real install). `Cache\Bundle` is copied per instance: its
+//!   `core_data.cbo` holds the source of every Lua script and text file, and
+//!   the game uses that instead of the files on disk (#11). So when the mod
+//!   files change, the instance's `core_data.cbo` is deleted and the game
+//!   rebuilds it from the mirror on the next start.
+//! - `Logs` is an empty real folder.
 
 use crate::dirs::Dirs;
 use crate::game::{Game, EXE};
@@ -26,13 +32,25 @@ const STATE_FILE: &str = ".smm-instance.json";
 const CACHE_BUILD_FILE: &str = ".smm-build";
 /// Lets the exe start outside the Steam folder without a relaunch via Steam.
 const STEAM_APPID_FILE: &str = r"Release\steam_appid.txt";
+/// Cache subfolders copied into each instance instead of shared.
+const PER_INSTANCE_CACHE: [&str; 1] = ["Bundle"];
+/// The bundle with the source of every Lua script and text file.
+const RAW_BUNDLE: &str = r"Bundle\core_data.cbo";
+/// Bumped when the instance layout changes; older instances are rebuilt.
+const LAYOUT: u32 = 2;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    layout: u32,
     game_dir: PathBuf,
     build_id: String,
     /// Files replaced by mods: path relative to the game folder -> mod id.
     overrides: BTreeMap<PathBuf, String>,
+    /// What the mod files were when the instance was last built (path, mod,
+    /// size, mtime); a change means the cached bundle is stale.
+    #[serde(default)]
+    fingerprint: Vec<String>,
 }
 
 /// Which mod provides each changed file.
@@ -69,6 +87,9 @@ pub struct Report {
     pub linked: usize,
     pub overrides: usize,
     pub cache_copied: usize,
+    /// Whether the instance's raw bundle was reset, so the next start reads
+    /// all scripts and text from the files (slower once).
+    pub bundle_reset: bool,
     pub conflicts: BTreeMap<PathBuf, Vec<String>>,
 }
 
@@ -128,10 +149,12 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
     let inst = dirs.instance(&profile.name);
     guard.check(&inst)?;
     let old = read_state(&inst).filter(|s| {
-        s.game_dir == game.dir && s.build_id == game.build_id && inst.join(EXE).is_file()
+        s.layout == LAYOUT && s.game_dir == game.dir && s.build_id == game.build_id && inst.join(EXE).is_file()
     });
     let overrides: BTreeMap<PathBuf, String> =
         plan.files.iter().map(|(rel, (id, _))| (rel.clone(), id.clone())).collect();
+    let fingerprint = fingerprint(&plan)?;
+    let old_fingerprint = old.as_ref().map(|s| s.fingerprint.clone());
 
     match old {
         None => {
@@ -140,15 +163,16 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
                 remove_tree(&inst)?;
             }
             report.linked = mirror(&game.dir, &inst, &guard)?;
-            link_dir(&inst.join("Cache"), &dirs.cache())?;
+            make_instance_cache(&inst.join("Cache"), &dirs.cache())?;
             std::fs::create_dir_all(inst.join("Logs"))?;
         }
         Some(old) => {
             // Until this build finishes, every file it may touch counts as
-            // changed, so an interrupted build is undone by the next one.
+            // changed (and the bundle as stale), so an interrupted build is
+            // undone by the next one.
             let mut pending = overrides.clone();
             pending.extend(old.overrides.clone());
-            write_state(&inst, game, &pending)?;
+            write_state(&inst, game, &pending, &["pending".into()])?;
             for rel in old.overrides.keys() {
                 restore(game, &inst, rel, &guard)?;
             }
@@ -162,10 +186,80 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
             Ok(())
         })?;
     }
+    if old_fingerprint.as_ref() != Some(&fingerprint) {
+        reset_raw_bundle(&inst.join("Cache"), &dirs.cache(), plan.files.is_empty(), &guard)?;
+        report.bundle_reset = true;
+    }
     report.overrides = plan.files.len();
     report.conflicts = plan.conflicts;
-    write_state(&inst, game, &overrides)?;
+    write_state(&inst, game, &overrides, &fingerprint)?;
     Ok(report)
+}
+
+/// One line per mod file: path, mod, size and modification time.
+fn fingerprint(plan: &Plan) -> Result<Vec<String>> {
+    plan.files
+        .iter()
+        .map(|(rel, (id, source))| {
+            let meta = std::fs::metadata(source).with_context(|| format!("Couldn't read {}", source.display()))?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Ok(format!("{}|{id}|{}|{mtime}", rel.display(), meta.len()))
+        })
+        .collect()
+}
+
+/// Makes the instance's `core_data.cbo` match its files: the vanilla one
+/// when no mod files are in place, otherwise none, so the game reads the
+/// scripts and text from the mirror and writes a new one.
+fn reset_raw_bundle(cache: &Path, shared: &Path, vanilla: bool, guard: &Guard) -> Result<()> {
+    let bundle = cache.join(RAW_BUNDLE);
+    guard.check(&bundle)?;
+    if std::fs::symlink_metadata(&bundle).is_ok() {
+        std::fs::remove_file(&bundle).with_context(|| format!("Couldn't remove {}", bundle.display()))?;
+    }
+    let original = shared.join(RAW_BUNDLE);
+    if vanilla && original.is_file() {
+        std::fs::copy(&original, &bundle)?;
+    }
+    Ok(())
+}
+
+/// Creates an instance's `Cache`: a real folder with `PER_INSTANCE_CACHE`
+/// copied from the shared cache and every other subfolder a junction to it.
+fn make_instance_cache(cache: &Path, shared: &Path) -> Result<()> {
+    std::fs::create_dir_all(cache)?;
+    for entry in std::fs::read_dir(shared)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let target = cache.join(&name);
+        if PER_INSTANCE_CACHE.iter().any(|p| name.eq_ignore_ascii_case(p)) {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            link_dir(&target, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target).with_context(|| format!("Couldn't copy {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn read_state(inst: &Path) -> Option<State> {
@@ -173,8 +267,14 @@ fn read_state(inst: &Path) -> Option<State> {
     serde_json::from_str(&text).ok()
 }
 
-fn write_state(inst: &Path, game: &Game, overrides: &BTreeMap<PathBuf, String>) -> Result<()> {
-    let state = State { game_dir: game.dir.clone(), build_id: game.build_id.clone(), overrides: overrides.clone() };
+fn write_state(inst: &Path, game: &Game, overrides: &BTreeMap<PathBuf, String>, fingerprint: &[String]) -> Result<()> {
+    let state = State {
+        layout: LAYOUT,
+        game_dir: game.dir.clone(),
+        build_id: game.build_id.clone(),
+        overrides: overrides.clone(),
+        fingerprint: fingerprint.to_vec(),
+    };
     let path = inst.join(STATE_FILE);
     let tmp = inst.join(format!("{STATE_FILE}.tmp"));
     std::fs::write(&tmp, serde_json::to_string_pretty(&state)?)?;
@@ -380,7 +480,8 @@ mod tests {
         t.write(r"game\Data\Scripts\MenuGame.lua", "vanilla menu");
         t.write(r"game\Survival\Scripts\game\SurvivalGame.lua", "vanilla survival");
         t.write(r"game\Cache\Shaders\shaders.sbc", "shaders");
-        t.write(r"game\Cache\Bundle\core.cbo", "bundle");
+        t.write(r"game\Cache\Bundle\core_data.cbo", "raw bundle");
+        t.write(r"game\Cache\Bundle\core_physics.cbo", "physics");
         t.write(r"game\Logs\game-old.log", "old log");
         t.write(r"smm\mods\day\mod.json", r#"{"id":"day","name":"Day"}"#);
         t.write(r"smm\mods\day\files\Data\Scripts\MenuGame.lua", "day menu");
@@ -404,7 +505,8 @@ mod tests {
         let report = build(&game, &dirs, &profile(&["day"]), &mods).unwrap();
         assert!(report.full);
         assert_eq!(report.linked, 3);
-        assert_eq!(report.cache_copied, 2);
+        assert_eq!(report.cache_copied, 3);
+        assert!(report.bundle_reset);
 
         let inst = dirs.instance("test");
         assert_eq!(t.read(r"smm\instances\test\Data\Scripts\MenuGame.lua"), "day menu");
@@ -412,11 +514,59 @@ mod tests {
         assert!(same_file(&inst.join(EXE), &game.dir.join(EXE)).unwrap(), "exe is a hardlink");
         assert!(!same_file(&inst.join(r"Data\Scripts\MenuGame.lua"), &game.dir.join(r"Data\Scripts\MenuGame.lua")).unwrap());
         assert_eq!(t.read(r"smm\instances\test\Release\steam_appid.txt"), "387990");
-        assert_eq!(t.read(r"smm\instances\test\Cache\Shaders\shaders.sbc"), "shaders", "cache via junction");
-        assert!(std::fs::symlink_metadata(inst.join("Cache")).unwrap().file_type().is_symlink());
+        let is_link = |rel: &str| std::fs::symlink_metadata(inst.join(rel)).unwrap().file_type().is_symlink();
+        assert!(!is_link("Cache"), "Cache is a real folder");
+        assert!(is_link(r"Cache\Shaders"), "big cache folders are shared");
+        assert_eq!(t.read(r"smm\instances\test\Cache\Shaders\shaders.sbc"), "shaders");
+        assert!(!is_link(r"Cache\Bundle"), "Bundle is per instance");
+        assert_eq!(t.read(r"smm\instances\test\Cache\Bundle\core_physics.cbo"), "physics");
+        assert!(!inst.join(r"Cache\Bundle\core_data.cbo").exists(), "stale raw bundle removed");
+        assert_eq!(t.read(r"smm\cache\Bundle\core_data.cbo"), "raw bundle", "shared one kept");
         assert!(inst.join("Logs").is_dir());
         assert!(!inst.join(r"Logs\game-old.log").exists(), "Logs isn't mirrored");
         assert!(missing_cache_files(&game, &dirs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_raw_bundle_follows_the_mod_files() {
+        let t = TestDir::new("bundle");
+        let (game, dirs) = setup(&t);
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        let bundle = dirs.instance("test").join(r"Cache\Bundle\core_data.cbo");
+
+        // No mods: the vanilla bundle.
+        build(&game, &dirs, &profile(&[]), &mods).unwrap();
+        assert_eq!(std::fs::read_to_string(&bundle).unwrap(), "raw bundle");
+
+        // Mods enabled: gone, then the game writes its own; unchanged mods keep it.
+        assert!(build(&game, &dirs, &profile(&["day"]), &mods).unwrap().bundle_reset);
+        assert!(!bundle.exists());
+        std::fs::write(&bundle, "built by the game").unwrap();
+        assert!(!build(&game, &dirs, &profile(&["day"]), &mods).unwrap().bundle_reset);
+        assert_eq!(std::fs::read_to_string(&bundle).unwrap(), "built by the game");
+
+        // An edited mod file makes it stale again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        t.write(r"smm\mods\day\files\Data\Scripts\MenuGame.lua", "day menu v2");
+        assert!(build(&game, &dirs, &profile(&["day"]), &mods).unwrap().bundle_reset);
+        assert!(!bundle.exists());
+
+        // Back to no mods: the vanilla bundle again.
+        build(&game, &dirs, &profile(&[]), &mods).unwrap();
+        assert_eq!(std::fs::read_to_string(&bundle).unwrap(), "raw bundle");
+    }
+
+    #[test]
+    fn old_instances_with_a_cache_junction_are_rebuilt() {
+        let t = TestDir::new("layout");
+        let (game, dirs) = setup(&t);
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        build(&game, &dirs, &profile(&["day"]), &mods).unwrap();
+        let state = dirs.instance("test").join(STATE_FILE);
+        let text = std::fs::read_to_string(&state).unwrap().replace("\"layout\": 2", "\"layout\": 1");
+        std::fs::write(&state, text).unwrap();
+        assert!(build(&game, &dirs, &profile(&["day"]), &mods).unwrap().full);
+        assert_eq!(t.read(r"smm\cache\Shaders\shaders.sbc"), "shaders", "shared cache survived the rebuild");
     }
 
     #[test]
