@@ -152,8 +152,20 @@ mod tests {
         t.write(r"Library\steamapps\common\Scrap Mechanic\Release\ScrapMechanic.exe", "");
 
         let game = find_in(&steam).unwrap();
-        assert_eq!(game.dir, lib.join(r"steamapps\common\Scrap Mechanic"));
+        // Compared in the on-disk form: CI's temp folder is a short 8.3 path.
+        assert_eq!(game.dir, true_case(&lib.join(r"steamapps\common\Scrap Mechanic")));
         assert_eq!(game.build_id, "26702088");
+    }
+
+    #[test]
+    fn true_case_fixes_casing_and_drops_the_verbatim_prefix() {
+        let t = TestDir::new("case");
+        t.write(r"Some Folder\file.txt", "");
+        let lower = PathBuf::from(t.path("some folder").to_string_lossy().to_lowercase());
+        let fixed = true_case(&lower);
+        assert!(fixed.ends_with("Some Folder"), "{}", fixed.display());
+        assert!(!fixed.to_string_lossy().starts_with(r"\\?\"));
+        assert!(fixed.is_dir());
     }
 
     #[test]
