@@ -1,0 +1,126 @@
+//! Command-line interface (until the window can do it all):
+//!
+//! ```text
+//! smm status                       game folder, build, data folder, Steam
+//! smm mods                         installed mods
+//! smm profiles                     profiles and their enabled mods
+//! smm new <profile>                create an empty profile
+//! smm enable <profile> <mod>...    enable mods (at the end of the load order)
+//! smm disable <profile> <mod>...   disable mods
+//! smm build <profile>              build or update the profile's instance
+//! smm launch <profile>             build it and start Scrap Mechanic from it
+//! ```
+
+use crate::dirs::Dirs;
+use crate::profile::Profile;
+use crate::{game, instance, mods};
+use anyhow::{bail, Result};
+
+const USAGE: &str = "Usage:
+  smm status
+  smm mods
+  smm profiles
+  smm new <profile>
+  smm enable <profile> <mod>...
+  smm disable <profile> <mod>...
+  smm build <profile>
+  smm launch <profile>";
+
+pub fn run(args: &[String]) -> Result<()> {
+    let dirs = Dirs::from_env()?;
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match (arg(0), arg(1)) {
+        (Some("status"), None) => status(&dirs),
+        (Some("mods"), None) => {
+            let mods = mods::list(&dirs.mods())?;
+            if mods.is_empty() {
+                println!("No mods in {}", dirs.mods().display());
+            }
+            for m in mods {
+                let files = m.files()?.len();
+                println!("{:<24} {} {} ({files} files)", m.id(), m.manifest.name, m.manifest.version);
+            }
+            Ok(())
+        }
+        (Some("profiles"), None) => {
+            let names = crate::profile::list(&dirs.profiles())?;
+            if names.is_empty() {
+                println!("No profiles yet: smm new <profile>");
+            }
+            for name in names {
+                let p = Profile::load(&dirs.profiles(), &name)?;
+                println!("{name}: {}", if p.mods.is_empty() { "no mods".into() } else { p.mods.join(", ") });
+            }
+            Ok(())
+        }
+        (Some("new"), Some(name)) if args.len() == 2 => {
+            if crate::profile::list(&dirs.profiles())?.iter().any(|n| n == name) {
+                bail!("Profile {name:?} already exists");
+            }
+            Profile::new(name)?.save(&dirs.profiles())?;
+            println!("Created profile {name:?}");
+            Ok(())
+        }
+        (Some(cmd @ ("enable" | "disable")), Some(name)) if args.len() > 2 => {
+            let mut p = Profile::load(&dirs.profiles(), name)?;
+            let installed = mods::list(&dirs.mods())?;
+            for id in &args[2..] {
+                if cmd == "enable" {
+                    if !installed.iter().any(|m| m.id() == id) {
+                        bail!("No mod with the id {id:?} (see smm mods)");
+                    }
+                    if !p.enable(id) {
+                        println!("{id} was already enabled");
+                    }
+                } else if !p.disable(id) {
+                    println!("{id} wasn't enabled");
+                }
+            }
+            p.save(&dirs.profiles())?;
+            println!("{name}: {}", if p.mods.is_empty() { "no mods".into() } else { p.mods.join(", ") });
+            Ok(())
+        }
+        (Some(cmd @ ("build" | "launch")), Some(name)) if args.len() == 2 => {
+            let game = game::find()?;
+            let p = Profile::load(&dirs.profiles(), name)?;
+            let mods = mods::list(&dirs.mods())?;
+            if game::process_running("ScrapMechanic.exe") {
+                bail!("Scrap Mechanic is running. Close it first.");
+            }
+            if cmd == "launch" && !game::process_running("steam.exe") {
+                bail!("Start Steam first: the game needs it.");
+            }
+            if !instance::missing_cache_files(&game, &dirs)?.is_empty() {
+                println!("Copying the game's Cache folder (only needed once per game update)...");
+            }
+            let report = instance::build(&game, &dirs, &p, &mods)?;
+            if report.full {
+                println!("Built {} ({} game files linked)", dirs.instance(name).display(), report.linked);
+            }
+            if report.cache_copied > 0 {
+                println!("Copied {} cache files", report.cache_copied);
+            }
+            println!("{} files from mods", report.overrides);
+            for (rel, ids) in &report.conflicts {
+                println!("Conflict: {} is changed by {} ({} wins)", rel.display(), ids.join(", "), ids.last().unwrap());
+            }
+            if cmd == "launch" {
+                crate::launch::start(&dirs, &game, name)?;
+                println!("Started Scrap Mechanic with profile {name:?}");
+            }
+            Ok(())
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn status(dirs: &Dirs) -> Result<()> {
+    match game::find() {
+        Ok(g) => println!("Game:     {} (build {})", g.dir.display(), g.build_id),
+        Err(e) => println!("Game:     not found: {e:#}"),
+    }
+    println!("Data:     {}", dirs.root.display());
+    println!("Steam:    {}", if game::process_running("steam.exe") { "running" } else { "not running" });
+    println!("Game running: {}", if game::process_running("ScrapMechanic.exe") { "yes" } else { "no" });
+    Ok(())
+}
