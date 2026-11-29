@@ -1,8 +1,14 @@
-//! The SMM window, styled like Scrap Mechanic's own menus (see `skin.rs`):
-//! the installed mods with on/off checkmarks and drag-to-reorder load order,
-//! a profile picker, details and conflicts for the selected mod, and the
-//! big Launch button.
+//! The SMM window, laid out like the Modrinth app and styled like Scrap
+//! Mechanic's menus (`skin.rs`):
+//!
+//! - a sidebar with PROFILES and LIBRARY and the game / Steam status;
+//! - Profiles: a card per profile with PLAY (`profiles.rs`);
+//! - a profile: its mods (switch on/off, reorder, remove, add) and settings;
+//! - Library: the installed mods, import (button or drag and drop), add to
+//!   profiles, delete (`library.rs`).
 
+mod library;
+mod profiles;
 mod skin;
 
 use crate::dirs::Dirs;
@@ -11,26 +17,27 @@ use crate::mods::{self, Mod};
 use crate::profile::{self, Profile};
 use crate::{icon, instance};
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, UiBuilder,
 };
 use serde::{Deserialize, Serialize};
 use skin::*;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const ICON_SIZE: i32 = 64;
-const ROW_HEIGHT: f32 = 52.0;
 const DEFAULT_PROFILE: &str = "Default";
+const SIDEBAR_W: f32 = 220.0;
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Scrap Mechanic Mod Manager")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([820.0, 520.0])
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_drag_and_drop(true)
             .with_icon(egui::IconData {
                 rgba: icon::rgba(ICON_SIZE, icon::ORANGE),
                 width: ICON_SIZE as u32,
@@ -44,7 +51,34 @@ pub fn run() -> eframe::Result {
 /// Window settings kept between runs, in `settings.json`.
 #[derive(Default, Serialize, Deserialize)]
 struct Settings {
+    /// The profile page that was open, if any.
+    #[serde(default)]
     profile: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Profiles,
+    Profile(String),
+    /// `Some(profile)`: picking mods to add to that profile.
+    Library(Option<String>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Content,
+    Settings,
+}
+
+enum Dialog {
+    NewProfile(String),
+    DeleteProfile(String),
+    RebuildProfile(String),
+    DeleteMod(String),
+    /// An import whose mod id is already installed.
+    Replace { path: PathBuf, id: String, name: String },
+    /// Pick the profiles a mod is in.
+    AddToProfiles(String),
 }
 
 enum Task {
@@ -52,23 +86,36 @@ enum Task {
     Done(Result<String, String>),
 }
 
-struct App {
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+pub struct App {
     dirs: Dirs,
     skin: Skin,
     game: Result<Game, String>,
     mods: Vec<Mod>,
     mods_error: Option<String>,
-    profiles: Vec<String>,
-    profile: Profile,
-    selected: Option<String>,
-    /// Index in the load order of the mod being dragged.
+    profiles: Vec<Profile>,
+    page: Page,
+    tab: Tab,
+    /// Library: the mod whose details are shown.
+    selected_mod: Option<String>,
+    search: String,
+    /// Profile page: index in the load order of the mod being dragged.
     dragging: Option<usize>,
-    new_profile: Option<String>,
-    task: Option<Receiver<Task>>,
-    status: Option<(String, bool)>,
+    rename: String,
+    dialog: Option<Dialog>,
+    /// The profile being launched, and the launch's messages.
+    task: Option<(String, Receiver<Task>)>,
+    progress: String,
+    toast: Option<Toast>,
     steam_running: bool,
     game_running: bool,
     last_poll: Instant,
+    icons: HashMap<String, Option<TextureHandle>>,
 }
 
 impl App {
@@ -85,9 +132,12 @@ impl App {
             style.visuals.widgets.inactive.weak_bg_fill = ROW;
             style.visuals.widgets.hovered.weak_bg_fill = ROW_HOVER;
             style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+            style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
             style.visuals.window_fill = HEADER;
+            style.visuals.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(20));
             style.visuals.panel_fill = Color32::TRANSPARENT;
             style.visuals.override_text_color = Some(TEXT);
+            style.spacing.button_padding = vec2(10.0, 6.0);
         });
 
         let mut app = App {
@@ -97,22 +147,30 @@ impl App {
             mods: Vec::new(),
             mods_error: None,
             profiles: Vec::new(),
-            profile: Profile::default(),
-            selected: None,
+            page: Page::Profiles,
+            tab: Tab::Content,
+            selected_mod: None,
+            search: String::new(),
             dragging: None,
-            new_profile: None,
+            rename: String::new(),
+            dialog: None,
             task: None,
-            status: None,
+            progress: String::new(),
+            toast: None,
             steam_running: false,
             game_running: false,
             last_poll: Instant::now() - Duration::from_secs(10),
+            icons: HashMap::new(),
         };
         app.reload();
+        let open = std::fs::read_to_string(app.dirs.root.join("settings.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+            .and_then(|s| s.profile);
+        if let Some(name) = open.filter(|n| app.profile(n).is_some()) {
+            app.open_profile(&name);
+        }
         app
-    }
-
-    fn settings_path(&self) -> PathBuf {
-        self.dirs.root.join("settings.json")
     }
 
     /// Re-reads mods and profiles from disk.
@@ -124,67 +182,109 @@ impl App {
             }
             Err(e) => self.mods_error = Some(format!("{e:#}")),
         }
-        self.profiles = profile::list(&self.dirs.profiles()).unwrap_or_default();
-        if self.profiles.is_empty() {
+        self.icons.clear();
+        if profile::list(&self.dirs.profiles()).unwrap_or_default().is_empty() {
             if let Ok(p) = Profile::new(DEFAULT_PROFILE) {
                 let _ = p.save(&self.dirs.profiles());
-                self.profiles.push(p.name);
             }
         }
-        let wanted = std::fs::read_to_string(self.settings_path())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
-            .and_then(|s| s.profile)
-            .filter(|p| self.profiles.contains(p))
-            .unwrap_or_else(|| self.profiles[0].clone());
-        self.switch_profile(&wanted);
-    }
-
-    fn switch_profile(&mut self, name: &str) {
-        if let Ok(p) = Profile::load(&self.dirs.profiles(), name) {
-            self.profile = p;
-            let settings = Settings { profile: Some(name.to_owned()) };
-            if let Ok(text) = serde_json::to_string_pretty(&settings) {
-                let _ = std::fs::create_dir_all(&self.dirs.root);
-                let _ = std::fs::write(self.settings_path(), text);
+        self.profiles = profile::list(&self.dirs.profiles())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|n| Profile::load(&self.dirs.profiles(), n).ok())
+            .collect();
+        // A page for a profile that no longer exists goes back to the list.
+        if let Page::Profile(name) | Page::Library(Some(name)) = &self.page {
+            if self.profile(name).is_none() {
+                self.page = Page::Profiles;
             }
         }
     }
 
-    fn save_profile(&mut self) {
-        if let Err(e) = self.profile.save(&self.dirs.profiles()) {
-            self.status = Some((format!("Couldn't save the profile: {e:#}"), true));
+    fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// Changes a profile and saves it.
+    fn edit_profile(&mut self, name: &str, f: impl FnOnce(&mut Profile)) {
+        let dir = self.dirs.profiles();
+        let mut error = None;
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.name == name) {
+            f(p);
+            if let Err(e) = p.save(&dir) {
+                error = Some(format!("Couldn't save the profile: {e:#}"));
+            }
         }
+        if let Some(e) = error {
+            self.toast(e, true);
+        }
+    }
+
+    fn open_profile(&mut self, name: &str) {
+        self.page = Page::Profile(name.to_owned());
+        self.tab = Tab::Content;
+        self.search.clear();
+        self.rename = name.to_owned();
+        self.save_settings();
+    }
+
+    fn go(&mut self, page: Page) {
+        if page != self.page {
+            self.search.clear();
+        }
+        self.page = page;
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
+        let profile = match &self.page {
+            Page::Profile(n) => Some(n.clone()),
+            _ => None,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&Settings { profile }) {
+            let _ = std::fs::create_dir_all(&self.dirs.root);
+            let _ = std::fs::write(self.dirs.root.join("settings.json"), text);
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
+    }
+
+    fn mod_by_id(&self, id: &str) -> Option<&Mod> {
+        self.mods.iter().find(|m| m.id() == id)
+    }
+
+    /// How many profiles contain the mod.
+    fn used_in(&self, id: &str) -> usize {
+        self.profiles.iter().filter(|p| p.contains(id)).count()
+    }
+
+    /// The mod's `icon.png`, or SMM's gear.
+    fn mod_icon(&mut self, ctx: &egui::Context, m: &Mod) -> Option<TextureHandle> {
+        if !self.icons.contains_key(m.id()) {
+            let tex = std::fs::read(m.dir.join("icon.png"))
+                .ok()
+                .and_then(|b| decode_png(&b))
+                .map(|img| ctx.load_texture(format!("mod-icon-{}", m.id()), img, TextureOptions::LINEAR));
+            self.icons.insert(m.id().to_owned(), tex);
+        }
+        self.icons.get(m.id()).cloned().flatten().or_else(|| self.skin.icon_mods.clone())
     }
 
     fn busy(&self) -> bool {
         self.task.is_some()
     }
 
-    /// Enabled mods in load order, then the others by name.
-    fn ordered_mods(&self) -> Vec<(usize, Option<usize>)> {
-        let mut out: Vec<(usize, Option<usize>)> = Vec::new();
-        for (pos, id) in self.profile.mods.iter().enumerate() {
-            if let Some(i) = self.mods.iter().position(|m| m.id() == id) {
-                out.push((i, Some(pos)));
-            }
-        }
-        let mut rest: Vec<usize> =
-            (0..self.mods.len()).filter(|&i| !self.profile.mods.iter().any(|id| id == self.mods[i].id())).collect();
-        rest.sort_by_key(|&i| self.mods[i].manifest.name.to_lowercase());
-        out.extend(rest.into_iter().map(|i| (i, None)));
-        out
+    fn can_launch(&self) -> bool {
+        self.game.is_ok() && !self.busy() && !self.game_running
     }
 
-    fn conflicts(&self) -> BTreeMap<PathBuf, Vec<String>> {
-        instance::plan(&self.profile, &self.mods).map(|p| p.conflicts).unwrap_or_default()
-    }
-
-    fn launch(&mut self, ctx: &egui::Context) {
+    fn launch(&mut self, ctx: &egui::Context, name: &str) {
         let Ok(game) = self.game.clone() else { return };
+        let Some(profile) = self.profile(name).cloned() else { return };
         let (tx, rx) = mpsc::channel();
         let dirs = self.dirs.clone();
-        let profile = self.profile.clone();
         let mods = self.mods.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -202,44 +302,86 @@ impl App {
                 if !instance::missing_cache_files(&game, &dirs)?.is_empty() {
                     send(Task::Progress("COPYING GAME CACHE...".into()));
                 } else {
-                    send(Task::Progress("BUILDING...".into()));
+                    send(Task::Progress("PREPARING...".into()));
                 }
                 let report = instance::build(&game, &dirs, &profile, &mods)?;
                 send(Task::Progress("STARTING...".into()));
                 crate::launch::start(&dirs, &game, &profile.name)?;
-                let mut msg = format!("Started Scrap Mechanic with profile \"{}\"", profile.name);
+                if let Ok(mut p) = Profile::load(&dirs.profiles(), &profile.name) {
+                    p.last_played = Some(now_secs());
+                    let _ = p.save(&dirs.profiles());
+                }
+                let mut msg = format!("Started Scrap Mechanic with \"{}\"", profile.name);
                 if report.bundle_reset && report.overrides > 0 {
-                    msg.push_str(". Mods changed, so loading takes a bit longer this time.");
+                    msg.push_str(". Mods changed, so loading takes a bit longer this time");
+                }
+                if !report.conflicts.is_empty() {
+                    msg.push_str(&format!(" ({} conflicting files)", report.conflicts.len()));
                 }
                 Ok(msg)
             })();
             send(Task::Done(result.map_err(|e| format!("{e:#}"))));
         });
-        self.task = Some(rx);
-        self.status = Some(("Preparing...".into(), false));
+        self.task = Some((name.to_owned(), rx));
+        self.progress = "PREPARING...".into();
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.task {
+        let mut done = None;
+        if let Some((_, rx)) = &self.task {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    Task::Progress(p) => self.status = Some((p, false)),
+                    Task::Progress(p) => self.progress = p,
                     Task::Done(r) => {
-                        self.status = Some(match r {
-                            Ok(m) => (m, false),
-                            Err(e) => (e, true),
-                        });
-                        self.task = None;
-                        self.last_poll = Instant::now() - Duration::from_secs(10);
+                        done = Some(r);
                         break;
                     }
                 }
             }
         }
+        if let Some(r) = done {
+            self.task = None;
+            match r {
+                Ok(m) => self.toast(m, false),
+                Err(e) => self.toast(e, true),
+            }
+            self.reload();
+            self.last_poll = Instant::now() - Duration::from_secs(10);
+        }
         if self.last_poll.elapsed() > Duration::from_secs(2) {
             self.steam_running = game::process_running("steam.exe");
             self.game_running = game::process_running("ScrapMechanic.exe");
             self.last_poll = Instant::now();
+        }
+    }
+
+    /// Imports a zip or folder; asks first when it would replace a mod.
+    fn import(&mut self, path: PathBuf) {
+        match crate::library::peek(&path) {
+            Ok(m) if self.mod_by_id(m.id()).is_some() => {
+                self.dialog = Some(Dialog::Replace { path, id: m.manifest.id.clone(), name: m.manifest.name.clone() });
+            }
+            Ok(_) => self.finish_import(&path, false),
+            Err(e) => self.toast(format!("Couldn't import {}: {e:#}", file_name(&path)), true),
+        }
+    }
+
+    fn finish_import(&mut self, path: &std::path::Path, replace: bool) {
+        match crate::library::import(&self.dirs, path, replace) {
+            Ok(got) => {
+                self.reload();
+                self.toast(format!("{} {}", if got.replaced { "Updated" } else { "Installed" }, got.name), false);
+                self.selected_mod = Some(got.id);
+            }
+            Err(e) => self.toast(format!("Couldn't import {}: {e:#}", file_name(path)), true),
+        }
+    }
+
+    fn pick_and_import(&mut self, folder: bool) {
+        let dialog = rfd::FileDialog::new().set_title(if folder { "Import a mod folder" } else { "Import a mod zip" });
+        let picked = if folder { dialog.pick_folder() } else { dialog.add_filter("Mod (.zip)", &["zip"]).pick_file() };
+        if let Some(path) = picked {
+            self.import(path);
         }
     }
 }
@@ -249,392 +391,383 @@ impl eframe::App for App {
         self.poll();
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_secs(2));
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for path in dropped {
+            self.import(path);
+        }
+
         egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             let full = ui.max_rect();
             paint_background(ui, &self.skin, full);
-            let area = full.shrink2(vec2(28.0, 22.0));
 
-            let top = Rect::from_min_size(area.min, vec2(area.width(), 44.0));
-            self.top_bar(&mut ui.new_child(UiBuilder::new().max_rect(top)));
+            let side = Rect::from_min_size(full.min, vec2(SIDEBAR_W, full.height()));
+            ui.painter().rect_filled(side, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x16, 0x18, 0x1B, 235));
+            self.sidebar(&mut ui.new_child(UiBuilder::new().max_rect(side.shrink2(vec2(16.0, 20.0)))));
 
-            let status_h = 30.0;
-            let body = Rect::from_min_max(pos2(area.left(), top.bottom() + 14.0), pos2(area.right(), area.bottom() - status_h - 8.0));
-            let details_w = (body.width() * 0.34).clamp(280.0, 380.0);
-            let list_rect = Rect::from_min_max(body.min, pos2(body.right() - details_w - 16.0, body.bottom()));
-            let details_rect = Rect::from_min_max(pos2(list_rect.right() + 16.0, body.top()), body.max);
-            self.mods_panel(&mut ui.new_child(UiBuilder::new().max_rect(list_rect)), list_rect);
-            self.details_panel(&mut ui.new_child(UiBuilder::new().max_rect(details_rect)), details_rect, &ctx);
-
-            let status = Rect::from_min_max(pos2(area.left(), area.bottom() - status_h), area.max);
-            self.status_bar(&mut ui.new_child(UiBuilder::new().max_rect(status)));
+            let backing = Rect::from_min_max(pos2(side.right(), full.top()), full.max);
+            ui.painter().rect_filled(backing, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x12, 0x14, 0x17, 200));
+            let content = Rect::from_min_max(pos2(side.right() + 28.0, full.top() + 24.0), full.max - vec2(28.0, 24.0));
+            let mut c = ui.new_child(UiBuilder::new().max_rect(content));
+            match self.page.clone() {
+                Page::Profiles => self.profiles_page(&mut c, &ctx),
+                Page::Profile(name) => self.profile_page(&mut c, &ctx, &name),
+                Page::Library(target) => self.library_page(&mut c, &ctx, target.as_deref()),
+            }
         });
+
+        // Files dragged over the window.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            painter.rect_stroke(rect.shrink(40.0), CornerRadius::same(RADIUS), Stroke::new(3.0, ACCENT), egui::StrokeKind::Inside);
+            let galley = painter.layout_job(spaced("DROP TO IMPORT MODS", 30.0, 3.0, ACCENT));
+            painter.galley(rect.center() - galley.size() / 2.0, galley, ACCENT);
+        }
+
+        self.dialogs(&ctx);
+        self.toast_area(&ctx);
     }
 }
 
 impl App {
-    fn top_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.label(spaced("SCRAP MECHANIC", 26.0, 3.0, TEXT));
-            ui.add_space(10.0);
-            ui.label(spaced("MOD MANAGER", 26.0, 3.0, ACCENT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                chip(ui, if self.steam_running { "STEAM RUNNING" } else { "STEAM NOT RUNNING" }, self.steam_running);
-                ui.add_space(8.0);
-                match &self.game {
-                    Ok(g) => chip(ui, &format!("GAME BUILD {}", g.build_id), true),
-                    Err(_) => chip(ui, "GAME NOT FOUND", false),
-                }
-                if self.game_running {
-                    ui.add_space(8.0);
-                    chip(ui, "GAME RUNNING", true);
-                }
-            });
-        });
-    }
-
-    fn mods_panel(&mut self, ui: &mut Ui, rect: Rect) {
-        let r = CornerRadius::same(RADIUS);
-        ui.painter().rect_filled(rect, r, PANEL);
-        let header = Rect::from_min_size(rect.min, vec2(rect.width(), 64.0));
-        ui.painter().rect_filled(header, CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 }, HEADER);
-        let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 70.0), rect.max);
-        ui.painter().rect_filled(footer, CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS }, FOOTER);
-
-        // Header: icon + MODS, counts, refresh.
-        let mut h = ui.new_child(UiBuilder::new().max_rect(header.shrink2(vec2(22.0, 0.0))));
-        h.horizontal_centered(|ui| {
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
             if let Some(tex) = &self.skin.icon_mods {
-                ui.image((tex.id(), vec2(26.0, 26.0)));
-                ui.add_space(6.0);
+                ui.image((tex.id(), vec2(34.0, 34.0)));
             }
-            ui.label(spaced("MODS", 22.0, 3.0, TEXT));
-            ui.add_space(10.0);
-            let enabled = self.profile.mods.len();
-            ui.label(RichText::new(format!("{enabled} of {} enabled", self.mods.len())).color(MUTED).size(14.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, &self.skin, "REFRESH", vec2(110.0, 34.0), !self.busy()).clicked() {
-                    self.reload();
-                }
-                if secondary_button(ui, &self.skin, "OPEN FOLDER", vec2(140.0, 34.0), true).clicked() {
-                    let _ = std::fs::create_dir_all(self.dirs.mods());
-                    let _ = std::process::Command::new("explorer").arg(self.dirs.mods()).spawn();
-                }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(spaced("SMM", 22.0, 4.0, TEXT));
+                ui.label(RichText::new("Scrap Mechanic Mod Manager").color(MUTED).size(11.0));
             });
         });
+        ui.add_space(28.0);
 
-        // The list.
-        let list = Rect::from_min_max(pos2(rect.left() + 16.0, header.bottom() + 12.0), pos2(rect.right() - 16.0, footer.top() - 10.0));
-        let mut l = ui.new_child(UiBuilder::new().max_rect(list));
-        if let Some(e) = &self.mods_error {
-            l.label(RichText::new(e).color(DANGER));
-        } else if self.mods.is_empty() {
-            l.add_space(20.0);
-            l.vertical_centered(|ui| {
-                ui.label(spaced("NO MODS YET", 18.0, 2.0, MUTED));
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("Put mods in {}", self.dirs.mods().display())).color(MUTED));
+        let on_profiles = matches!(self.page, Page::Profiles | Page::Profile(_));
+        if nav_item(ui, "PROFILES", self.profiles.len(), on_profiles).clicked() {
+            self.go(Page::Profiles);
+        }
+        if let Page::Profile(name) = self.page.clone() {
+            sub_nav_item(ui, &name);
+        }
+        ui.add_space(4.0);
+        let on_library = matches!(self.page, Page::Library(_));
+        if nav_item(ui, "LIBRARY", self.mods.len(), on_library).clicked() {
+            self.go(Page::Library(None));
+        }
+
+        let bottom = ui.max_rect();
+        let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 150.0), bottom.max);
+        let mut s = ui.new_child(UiBuilder::new().max_rect(status).layout(egui::Layout::bottom_up(Align::Min)));
+        s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        if !self.skin.game_fonts {
+            s.label(RichText::new("Game fonts not found: plain look").color(DIM).size(11.0));
+        }
+        s.add_space(10.0);
+        if let Ok(g) = &self.game {
+            s.label(RichText::new(g.dir.display().to_string()).color(DIM).size(10.5));
+            s.add_space(2.0);
+        }
+        status_line(&mut s, if self.game_running { "Game running" } else { "Game closed" }, self.game_running, true);
+        status_line(&mut s, if self.steam_running { "Steam running" } else { "Steam not running" }, self.steam_running, false);
+        match &self.game {
+            Ok(g) => status_line(&mut s, &format!("Game build {}", g.build_id), true, false),
+            Err(_) => status_line(&mut s, "Game not found", false, false),
+        };
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog.take() else { return };
+        let mut keep = true;
+        let mut next: Option<Dialog> = None;
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new(egui::Id::unique("smm-dialog"))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .frame(Frame::new().fill(HEADER).corner_radius(CornerRadius::same(RADIUS)).inner_margin(Margin::same(26)))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                match &dialog {
+                    Dialog::NewProfile(name) => {
+                        let mut name = name.clone();
+                        ui.label(spaced("NEW PROFILE", 20.0, 2.0, TEXT));
+                        ui.add_space(14.0);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut name)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Profile name")
+                                .margin(vec2(10.0, 8.0)),
+                        );
+                        edit.request_focus();
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "CREATE", false);
+                        if cancel || esc {
+                            keep = false;
+                        } else if ok || enter {
+                            let name = name.trim().to_owned();
+                            match Profile::new(&name) {
+                                Ok(_) if self.profile(&name).is_some() => {
+                                    self.toast(format!("A profile named \"{name}\" already exists"), true)
+                                }
+                                Ok(p) => {
+                                    let _ = p.save(&self.dirs.profiles());
+                                    self.reload();
+                                    self.open_profile(&name);
+                                    keep = false;
+                                }
+                                Err(e) => self.toast(format!("{e:#}"), true),
+                            }
+                        }
+                        if keep {
+                            next = Some(Dialog::NewProfile(name));
+                        }
+                    }
+                    Dialog::DeleteProfile(name) => {
+                        ui.label(spaced("DELETE PROFILE?", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "\"{name}\" and its game copy will be deleted. Your mods stay in the library, and your saves aren't touched."
+                            ))
+                            .color(MUTED)
+                            .size(14.0),
+                        );
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "DELETE", true);
+                        if ok || enter {
+                            match profile::delete(&self.dirs, name) {
+                                Ok(()) => self.toast(format!("Deleted profile \"{name}\""), false),
+                                Err(e) => self.toast(format!("{e:#}"), true),
+                            }
+                            self.page = Page::Profiles;
+                            self.save_settings();
+                            self.reload();
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
+                    Dialog::RebuildProfile(name) => {
+                        ui.label(spaced("REBUILD GAME COPY?", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "The game copy of \"{name}\" is deleted and built again on the next launch. Use this if the game misbehaves with this profile."
+                            ))
+                            .color(MUTED)
+                            .size(14.0),
+                        );
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "REBUILD", false);
+                        if ok || enter {
+                            match instance::remove_tree(&self.dirs.instance(name)) {
+                                Ok(()) => self.toast("Game copy removed; it's rebuilt on the next launch", false),
+                                Err(e) => self.toast(format!("{e:#}"), true),
+                            }
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
+                    Dialog::DeleteMod(id) => {
+                        let name = self.mod_by_id(id).map(|m| m.manifest.name.clone()).unwrap_or_else(|| id.clone());
+                        let used = self.used_in(id);
+                        ui.label(spaced("DELETE MOD?", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let extra = if used > 0 {
+                            format!(" It's also removed from {used} profile{}.", if used == 1 { "" } else { "s" })
+                        } else {
+                            String::new()
+                        };
+                        ui.label(RichText::new(format!("\"{name}\" will be deleted from the library.{extra}")).color(MUTED).size(14.0));
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "DELETE", true);
+                        if ok || enter {
+                            match crate::library::delete(&self.dirs, id) {
+                                Ok(()) => self.toast(format!("Deleted {name}"), false),
+                                Err(e) => self.toast(format!("{e:#}"), true),
+                            }
+                            self.selected_mod = None;
+                            self.reload();
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
+                    Dialog::Replace { path, id, name } => {
+                        ui.label(spaced("REPLACE MOD?", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "\"{name}\" ({id}) is already installed. Replace it with the one from {}?",
+                                file_name(path)
+                            ))
+                            .color(MUTED)
+                            .size(14.0),
+                        );
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "REPLACE", false);
+                        if ok || enter {
+                            let path = path.clone();
+                            self.finish_import(&path, true);
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
+                    Dialog::AddToProfiles(id) => {
+                        let name = self.mod_by_id(id).map(|m| m.manifest.name.clone()).unwrap_or_else(|| id.clone());
+                        ui.label(spaced("ADD TO PROFILES", 20.0, 2.0, TEXT));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&name).color(MUTED).size(14.0));
+                        ui.add_space(14.0);
+                        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+                        for p in names {
+                            let inside = self.profile(&p).is_some_and(|x| x.contains(id));
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                            let fill = if resp.hovered() { ROW_HOVER } else { ROW };
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                            let check = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
+                            paint_check(ui, &self.skin, check, inside, resp.hovered());
+                            let g = ui.painter().layout_job(spaced(&p.to_uppercase(), 14.0, 1.0, TEXT));
+                            ui.painter().galley(pos2(rect.left() + 48.0, rect.center().y - g.size().y / 2.0), g, TEXT);
+                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                let id = id.clone();
+                                self.edit_profile(&p, |prof| {
+                                    if inside {
+                                        prof.remove(&id);
+                                    } else {
+                                        prof.add(&id);
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(14.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, &self.skin, "DONE", vec2(110.0, 38.0), true).clicked() || esc || enter {
+                                keep = false;
+                            }
+                        });
+                    }
+                }
             });
-        } else {
-            self.mod_rows(&mut l);
-        }
-
-        // Footer: profile picker.
-        let mut f = ui.new_child(UiBuilder::new().max_rect(footer.shrink2(vec2(18.0, 0.0))));
-        f.horizontal_centered(|ui| self.profile_bar(ui));
-    }
-
-    fn mod_rows(&mut self, ui: &mut Ui) {
-        let rows = self.ordered_mods();
-        let conflicts = self.conflicts();
-        let conflicted: Vec<&String> = conflicts.values().flatten().collect();
-        let mut toggle: Option<String> = None;
-        let mut drop_at: Option<(usize, usize)> = None;
-        let mut row_rects: Vec<(Rect, Option<usize>)> = Vec::new();
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let released = ui.input(|i| i.pointer.any_released());
-
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, pos) in &rows {
-                let m = &self.mods[*i];
-                let id = m.id().to_owned();
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-                row_rects.push((rect, *pos));
-                let selected = self.selected.as_deref() == Some(id.as_str());
-                let enabled = pos.is_some();
-                let fill = if selected { SELECTED } else if resp.hovered() { ROW_HOVER } else { ROW };
-                ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
-                if selected {
-                    ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
-                }
-
-                // Drag handle (enabled mods only: they have a load order).
-                let mut x = rect.left() + 10.0;
-                if let Some(p) = pos {
-                    let handle = Rect::from_min_size(pos2(x, rect.top()), vec2(22.0, rect.height()));
-                    let h = ui.interact(handle, ui.scope_id().with(("drag", &id)), Sense::drag()).on_hover_cursor(CursorIcon::Grab);
-                    if h.drag_started() {
-                        self.dragging = Some(*p);
-                    }
-                    let c = if h.hovered() || self.dragging == Some(*p) { ACCENT } else { DIM };
-                    for k in 0..3 {
-                        let y = rect.center().y - 6.0 + k as f32 * 6.0;
-                        ui.painter().line_segment([pos2(x + 4.0, y), pos2(x + 18.0, y)], Stroke::new(2.0, c));
-                    }
-                    let n = ui.painter().layout_no_wrap(format!("{}", p + 1), egui::FontId::proportional(12.0), MUTED);
-                    ui.painter().galley(pos2(x + 26.0, rect.center().y - n.size().y / 2.0), n, MUTED);
-                }
-                x += 48.0;
-
-                // Checkmark.
-                let check = Rect::from_center_size(pos2(x + 12.0, rect.center().y), vec2(24.0, 24.0));
-                let c = ui.interact(check.expand(6.0), ui.scope_id().with(("check", &id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                paint_check(ui, &self.skin, check, enabled, c.hovered());
-                if c.clicked() {
-                    toggle = Some(id.clone());
-                }
-                x += 40.0;
-
-                // Name, version/author, conflict marker.
-                let name_color = if selected { ACCENT } else if enabled { TEXT } else { MUTED };
-                let name = ui.painter().layout_job(spaced(&m.manifest.name.to_uppercase(), 15.0, 1.0, name_color));
-                ui.painter().galley(pos2(x, rect.center().y - name.size().y / 2.0), name, name_color);
-                let mut right = vec![];
-                if !m.manifest.version.is_empty() {
-                    right.push(format!("v{}", m.manifest.version));
-                }
-                if !m.manifest.author.is_empty() {
-                    right.push(m.manifest.author.clone());
-                }
-                let meta = ui.painter().layout_no_wrap(right.join("  ·  "), egui::FontId::proportional(13.0), MUTED);
-                let mut mx = rect.right() - 16.0 - meta.size().x;
-                ui.painter().galley(pos2(mx, rect.center().y - meta.size().y / 2.0), meta, MUTED);
-                if enabled && conflicted.contains(&&id) {
-                    mx -= 30.0;
-                    let warn = Rect::from_center_size(pos2(mx + 10.0, rect.center().y), vec2(20.0, 20.0));
-                    ui.painter().circle_filled(warn.center(), 10.0, ACCENT);
-                    let g = ui.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), ON_ACCENT);
-                    ui.painter().galley(warn.center() - g.size() / 2.0, g, ON_ACCENT);
-                }
-
-                if resp.clicked() {
-                    self.selected = Some(id.clone());
-                }
-                ui.add_space(6.0);
-            }
-
-            // Drop indicator and drop.
-            if let (Some(from), Some(p)) = (self.dragging, pointer) {
-                let enabled_rects: Vec<Rect> = row_rects.iter().filter(|(_, pos)| pos.is_some()).map(|(r, _)| *r).collect();
-                if !enabled_rects.is_empty() {
-                    let to = enabled_rects.iter().position(|r| p.y < r.center().y).unwrap_or(enabled_rects.len());
-                    let y = if to < enabled_rects.len() { enabled_rects[to].top() - 3.0 } else { enabled_rects[enabled_rects.len() - 1].bottom() + 3.0 };
-                    let r = enabled_rects[0];
-                    ui.painter().line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(3.0, ACCENT));
-                    if released {
-                        drop_at = Some((from, to));
-                    }
-                }
-            }
-        });
-
-        if released {
-            self.dragging = None;
-        }
-        if let Some((from, to)) = drop_at {
-            if from < self.profile.mods.len() {
-                let id = self.profile.mods.remove(from);
-                let to = if to > from { to - 1 } else { to }.min(self.profile.mods.len());
-                if to != from {
-                    self.status = Some((format!("Moved {id} to position {}", to + 1), false));
-                }
-                self.profile.mods.insert(to, id);
-                self.save_profile();
-            }
-        }
-        if let Some(id) = toggle {
-            if !self.profile.enable(&id) {
-                self.profile.disable(&id);
-            }
-            self.save_profile();
+        if keep {
+            self.dialog = Some(next.unwrap_or(dialog));
         }
     }
 
-    fn profile_bar(&mut self, ui: &mut Ui) {
-        ui.label(spaced("PROFILE", 14.0, 2.0, MUTED));
-        ui.add_space(8.0);
-        if let Some(name) = &mut self.new_profile {
-            let edit = ui.add(egui::TextEdit::singleline(name).desired_width(200.0).hint_text("Profile name"));
-            edit.request_focus();
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let create = secondary_button(ui, &self.skin, "CREATE", vec2(100.0, 36.0), true).clicked() || enter;
-            if secondary_button(ui, &self.skin, "CANCEL", vec2(100.0, 36.0), true).clicked() || esc {
-                self.new_profile = None;
-            } else if create {
-                let name = name.trim().to_owned();
-                match Profile::new(&name) {
-                    Ok(_) if self.profiles.contains(&name) => self.status = Some((format!("A profile named \"{name}\" already exists"), true)),
-                    Ok(p) => {
-                        let _ = p.save(&self.dirs.profiles());
-                        self.profiles = profile::list(&self.dirs.profiles()).unwrap_or_default();
-                        self.switch_profile(&name);
-                        self.new_profile = None;
-                    }
-                    Err(e) => self.status = Some((format!("{e:#}"), true)),
-                }
-            }
+    fn toast_area(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.toast else { return };
+        let life = if t.error { 9.0 } else { 5.0 };
+        if t.at.elapsed().as_secs_f32() > life {
+            self.toast = None;
             return;
         }
-        let mut pick: Option<String> = None;
-        egui::ComboBox::from_id_salt("profile")
-            .selected_text(RichText::new(&self.profile.name).size(15.0))
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                for p in &self.profiles {
-                    if ui.selectable_label(*p == self.profile.name, p).clicked() {
-                        pick = Some(p.clone());
-                    }
-                }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let (text, error) = (t.text.clone(), t.error);
+        let width = (ctx.content_rect().width() * 0.45).max(320.0);
+        egui::Area::new(egui::Id::unique("smm-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -22.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(HEADER)
+                    .stroke(Stroke::new(1.5, if error { DANGER } else { ACCENT }))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.label(RichText::new(text).color(if error { DANGER } else { TEXT }).size(14.0));
+                    });
             });
-        if let Some(p) = pick {
-            self.switch_profile(&p);
-        }
-        ui.add_space(8.0);
-        if secondary_button(ui, &self.skin, "NEW PROFILE", vec2(150.0, 36.0), !self.busy()).clicked() {
-            self.new_profile = Some(String::new());
-        }
-    }
-
-    fn details_panel(&mut self, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), DETAILS);
-        let button_h = 64.0;
-        let launch_rect = Rect::from_min_max(pos2(rect.left() + 18.0, rect.bottom() - button_h - 18.0), pos2(rect.right() - 18.0, rect.bottom() - 18.0));
-        let content = Rect::from_min_max(rect.min + vec2(22.0, 22.0), pos2(rect.right() - 22.0, launch_rect.top() - 12.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(content));
-        ScrollArea::vertical().auto_shrink([false, false]).show(&mut c, |ui| {
-            let selected = self.selected.as_ref().and_then(|id| self.mods.iter().find(|m| m.id() == id)).cloned();
-            match selected {
-                Some(m) => self.mod_details(ui, &m),
-                None => self.profile_details(ui),
-            }
-        });
-
-        let mut b = ui.new_child(UiBuilder::new().max_rect(launch_rect));
-        let label = if let (Some(_), Some((s, _))) = (&self.task, &self.status) {
-            s.clone()
-        } else if self.game_running {
-            "GAME RUNNING".into()
-        } else {
-            "LAUNCH".into()
-        };
-        let can = self.game.is_ok() && !self.busy() && !self.game_running;
-        if gold_button(&mut b, &self.skin, &label, launch_rect.size(), can).clicked() {
-            self.launch(ctx);
-        }
-    }
-
-    fn mod_details(&mut self, ui: &mut Ui, m: &Mod) {
-        ui.label(spaced(&m.manifest.name.to_uppercase(), 20.0, 1.5, TEXT));
-        ui.add_space(10.0);
-        detail_row(ui, "VERSION", if m.manifest.version.is_empty() { "-" } else { &m.manifest.version });
-        detail_row(ui, "AUTHOR", if m.manifest.author.is_empty() { "-" } else { &m.manifest.author });
-        let files = m.files().unwrap_or_default();
-        detail_row(ui, "FILES", &files.len().to_string());
-        if let (Some(built_for), Ok(g)) = (&m.manifest.game_build, &self.game) {
-            if built_for != &g.build_id {
-                ui.add_space(4.0);
-                ui.label(RichText::new(format!("Made for game build {built_for}, you have {}", g.build_id)).color(ACCENT));
-            }
-        }
-        if !m.manifest.description.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new(&m.manifest.description).color(TEXT).size(14.0));
-        }
-        let conflicts = self.conflicts();
-        let mine: Vec<(&PathBuf, &Vec<String>)> = conflicts.iter().filter(|(_, ids)| ids.iter().any(|i| i == m.id())).collect();
-        if !mine.is_empty() {
-            ui.add_space(14.0);
-            ui.label(spaced("CONFLICTS", 14.0, 2.0, ACCENT));
-            for (path, ids) in mine {
-                let winner = ids.last().map(String::as_str).unwrap_or("");
-                ui.label(RichText::new(format!("{}\n  changed by {}; {winner} wins", path.display(), ids.join(", "))).color(MUTED).size(13.0));
-            }
-        }
-        ui.add_space(14.0);
-        ui.label(spaced("CHANGED FILES", 14.0, 2.0, MUTED));
-        for f in files.iter().take(12) {
-            ui.label(RichText::new(f.display().to_string()).color(MUTED).size(13.0));
-        }
-        if files.len() > 12 {
-            ui.label(RichText::new(format!("and {} more", files.len() - 12)).color(MUTED).size(13.0));
-        }
-    }
-
-    fn profile_details(&mut self, ui: &mut Ui) {
-        ui.label(spaced(&self.profile.name.to_uppercase(), 20.0, 1.5, TEXT));
-        ui.add_space(10.0);
-        detail_row(ui, "ENABLED MODS", &self.profile.mods.len().to_string());
-        let conflicts = self.conflicts();
-        detail_row(ui, "CONFLICTS", &conflicts.len().to_string());
-        ui.add_space(12.0);
-        if self.profile.mods.is_empty() {
-            ui.label(RichText::new("No mods enabled: launching plays the normal game.").color(MUTED).size(14.0));
-        } else {
-            ui.label(RichText::new("Load order: when two mods change the same file, the lower one wins. Drag the handles to reorder.").color(MUTED).size(14.0));
-        }
-        if !conflicts.is_empty() {
-            ui.add_space(14.0);
-            ui.label(spaced("CONFLICTS", 14.0, 2.0, ACCENT));
-            for (path, ids) in &conflicts {
-                let winner = ids.last().map(String::as_str).unwrap_or("");
-                ui.label(RichText::new(format!("{}\n  {}; {winner} wins", path.display(), ids.join(", "))).color(MUTED).size(13.0));
-            }
-        }
-        ui.add_space(14.0);
-        ui.label(RichText::new("Select a mod for its details.").color(MUTED).size(13.0));
-    }
-
-    fn status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            match (&self.status, &self.game) {
-                (Some((msg, err)), _) => {
-                    ui.label(RichText::new(msg).color(if *err { DANGER } else { TEXT }).size(14.0));
-                }
-                (None, Ok(g)) => {
-                    ui.label(RichText::new(format!("Game: {}", g.dir.display())).color(MUTED).size(13.0));
-                }
-                (None, Err(e)) => {
-                    ui.label(RichText::new(e).color(DANGER).size(14.0));
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(12.0));
-                if !self.skin.game_fonts {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("game fonts not found").color(DIM).size(12.0));
-                }
-            });
-        });
     }
 }
 
-fn chip(ui: &mut Ui, text: &str, good: bool) {
-    let job = spaced(text, 12.0, 1.5, if good { TEXT } else { DANGER });
-    let galley = ui.painter().layout_job(job);
-    let size = galley.size() + vec2(24.0, 14.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same((size.y / 2.0) as u8), Color32::from_rgba_unmultiplied(0x43, 0x56, 0x5C, 220));
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+/// A sidebar entry.
+fn nav_item(ui: &mut Ui, text: &str, count: usize, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    if active || resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), if active { SELECTED } else { ROW_HOVER });
+    }
+    if active {
+        let bar = Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(4.0, rect.height() - 16.0));
+        ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT);
+    }
+    let color = if active { ACCENT } else { TEXT };
+    let g = ui.painter().layout_job(spaced(text, 15.0, 2.0, color));
+    ui.painter().galley(pos2(rect.left() + 16.0, rect.center().y - g.size().y / 2.0), g, color);
+    let n = ui.painter().layout_no_wrap(count.to_string(), egui::FontId::proportional(13.0), MUTED);
+    ui.painter().galley(pos2(rect.right() - 14.0 - n.size().x, rect.center().y - n.size().y / 2.0), n, MUTED);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn detail_row(ui: &mut Ui, label: &str, value: &str) {
+fn sub_nav_item(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let x = rect.left() + 18.0;
+    ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.center().y)], Stroke::new(1.5, DIM));
+    ui.painter().line_segment([pos2(x, rect.center().y), pos2(x + 10.0, rect.center().y)], Stroke::new(1.5, DIM));
+    let g = ui.painter().layout_job(spaced(&truncate(&text.to_uppercase(), 18), 12.0, 1.0, TEXT));
+    ui.painter().galley(pos2(x + 16.0, rect.center().y - g.size().y / 2.0), g, TEXT);
+}
+
+fn status_line(ui: &mut Ui, text: &str, good: bool, neutral_when_bad: bool) {
     ui.horizontal(|ui| {
-        ui.label(spaced(label, 12.0, 1.5, MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).color(ACCENT).size(14.0));
-        });
+        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+        let color = if good {
+            Color32::from_rgb(0x6C, 0xD6, 0x7A)
+        } else if neutral_when_bad {
+            DIM
+        } else {
+            DANGER
+        };
+        ui.painter().circle_filled(dot.center(), 4.0, color);
+        ui.label(RichText::new(text).color(if good || neutral_when_bad { MUTED } else { DANGER }).size(12.5));
     });
-    let r = ui.available_rect_before_wrap();
-    ui.painter().line_segment([pos2(r.left(), r.top() + 2.0), pos2(r.right(), r.top() + 2.0)], Stroke::new(1.0, Color32::from_white_alpha(18)));
-    ui.add_space(6.0);
+}
+
+/// Confirm / Cancel row for dialogs; returns (confirm, cancel).
+fn dialog_buttons(ui: &mut Ui, skin: &Skin, ok: &str, danger: bool) -> (bool, bool) {
+    let mut res = (false, false);
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        let ok_clicked = if danger {
+            danger_button(ui, ok, vec2(130.0, 40.0)).clicked()
+        } else {
+            gold_button(ui, skin, ok, vec2(140.0, 44.0), true).clicked()
+        };
+        ui.add_space(8.0);
+        let cancel = secondary_button(ui, skin, "CANCEL", vec2(120.0, 40.0), true).clicked();
+        res = (ok_clicked, cancel);
+    });
+    res
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}...", s.chars().take(max.saturating_sub(3)).collect::<String>())
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// "just now", "5 min ago", "3 h ago", "yesterday", "2 days ago".
+fn ago(secs: u64) -> String {
+    let d = now_secs().saturating_sub(secs);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} days ago", d / 86_400),
+    }
 }

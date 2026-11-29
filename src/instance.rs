@@ -65,7 +65,7 @@ pub struct Plan {
 
 pub fn plan(profile: &Profile, mods: &[Mod]) -> Result<Plan> {
     let mut plan = Plan::default();
-    for id in &profile.mods {
+    for id in &profile.enabled() {
         let m = mods
             .iter()
             .find(|m| m.id() == id)
@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn profile(mods: &[&str]) -> Profile {
-        Profile { name: "test".into(), mods: mods.iter().map(|m| m.to_string()).collect() }
+        Profile { name: "test".into(), mods: mods.iter().map(|m| m.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
@@ -589,6 +589,18 @@ mod tests {
         build(&game, &dirs, &profile(&[]), &mods).unwrap();
         assert!(same_file(&inst.join(menu), &game.dir.join(menu)).unwrap(), "hardlink back");
         assert_eq!(t.read(r"game\Data\Scripts\MenuGame.lua"), "vanilla menu");
+    }
+
+    #[test]
+    fn switched_off_mods_are_not_applied() {
+        let t = TestDir::new("switched-off");
+        let (game, dirs) = setup(&t);
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        let mut p = profile(&["day", "extra"]);
+        p.set_enabled("extra", false);
+        build(&game, &dirs, &p, &mods).unwrap();
+        assert_eq!(t.read(r"smm\instances\test\Data\Scripts\MenuGame.lua"), "day menu");
+        assert!(!dirs.instance("test").join(r"Survival\Scripts\new.lua").exists());
     }
 
     #[test]
