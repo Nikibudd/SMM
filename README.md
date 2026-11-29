@@ -20,8 +20,13 @@ Early development. Proof of concept findings:
   from `Release\ScrapMechanic.exe` uses the mirror's `Data`, `Survival` etc.
   It logs `NOT Running from steam install dir` but runs normally with Steam
   open and `steam_appid.txt` (`387990`) next to the exe.
-- `Cache` (compiled shaders etc., ~5 GB) has to be a real copy: the game
-  writes into it, and without it shaders fail to load. `Logs` is written too.
+- Modded Lua in the mirror runs (tested with a changed log line in
+  `terrain_warehouse.lua`), while the Steam install stays untouched.
+- `Cache` (compiled shaders etc., ~5 GB) has to be a real, complete copy: the
+  game writes into it, and without it shaders fail to load. **Starting the
+  game with an incomplete `Cache` makes Steam mark the install as corrupt and
+  repair it**, which reverts hand-edited game files. `Logs` is written too,
+  and the game creates icon folders under `*/Gui/*Icons`.
 - Saves still live in `%APPDATA%\Axolot Games\Scrap Mechanic\User`, shared
   with the unmodded game.
 - Lua `print` doesn't reach the game log; `sm.log.info` does.
