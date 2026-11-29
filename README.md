@@ -20,11 +20,24 @@ Early development. Proof of concept findings:
   from `Release\ScrapMechanic.exe` uses the mirror's `Data`, `Survival` etc.
   It logs `NOT Running from steam install dir` but runs normally with Steam
   open and `steam_appid.txt` (`387990`) next to the exe.
-- `Cache` (compiled shaders etc., ~5 GB) has to be a real copy: the game
-  writes into it, and without it shaders fail to load. `Logs` is written too.
+- **The game doesn't read Lua scripts or text files from disk** when they're
+  in `Cache\Bundle\core_data.cbo`: an LZ4-compressed bundle with the source
+  of ~34,650 data files (all `.lua`, language files like `InterfaceTags.txt`).
+  Without that file, the game reads everything from the folder it runs from
+  (`Raw cache miss!` in the log) and writes a new bundle. So each instance
+  gets its own `Cache\Bundle`, and SMM deletes its `core_data.cbo` whenever
+  the mod files change. Tested: modded Lua (alert on world load) and text
+  (Play button) both show in game.
+- The rest of `Cache` (compiled shaders etc., ~5 GB) is one shared, complete
+  copy (junctions from each instance): the game writes into it, and without
+  it shaders fail to load. **Starting the game with an incomplete `Cache`
+  made Steam mark the install as corrupt and repair it**, which reverts
+  hand-edited game files. `Logs` is written too, and the game creates icon
+  folders under `*/Gui/*Icons`.
 - Saves still live in `%APPDATA%\Axolot Games\Scrap Mechanic\User`, shared
   with the unmodded game.
-- Lua `print` doesn't reach the game log; `sm.log.info` does.
+- Lua `print` doesn't reach the game log; `sm.log.info` does (from scripts
+  the game actually loads from disk).
 
 ## Building
 
