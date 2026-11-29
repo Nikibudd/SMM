@@ -1,0 +1,20 @@
+[package]
+name = "smm"
+version = "0.1.0"
+edition = "2021"
+description = "Scrap Mechanic Mod Manager"
+
+[[bin]]
+name = "smm"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+
+[build-dependencies]
+# Embeds the app icon in the exe.
+winresource = "0.1"
