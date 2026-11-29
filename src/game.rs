@@ -50,9 +50,20 @@ pub fn find_in(steam: &Path) -> Result<Game> {
         if !dir.join(EXE).is_file() {
             bail!("Scrap Mechanic is listed in {} but {} is missing", library.display(), dir.join(EXE).display());
         }
-        return Ok(Game { dir, build_id: field("buildid").unwrap_or_default() });
+        return Ok(Game { dir: true_case(&dir), build_id: field("buildid").unwrap_or_default() });
     }
     bail!("Scrap Mechanic isn't installed in any Steam library")
+}
+
+/// The path with the casing it has on disk (Steam stores it lower-case).
+fn true_case(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(p) => {
+            let s = p.to_string_lossy();
+            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+        }
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 #[cfg(windows)]
