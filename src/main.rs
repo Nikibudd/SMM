@@ -13,6 +13,7 @@ mod cli;
 mod dirs;
 mod game;
 mod icon;
+mod images;
 mod instance;
 mod launch;
 mod library;

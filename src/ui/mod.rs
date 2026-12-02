@@ -121,6 +121,7 @@ pub struct App {
 impl App {
     fn new(ctx: &egui::Context) -> App {
         let dirs = Dirs::from_env().unwrap_or(Dirs { root: PathBuf::from("SMM") });
+        crate::images::watch(dirs.instances());
         let game = game::find().map_err(|e| format!("{e:#}"));
         let skin = Skin::load(ctx, game.as_ref().ok().map(|g| g.dir.as_path()));
         ctx.all_styles_mut(|style| {
