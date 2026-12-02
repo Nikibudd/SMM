@@ -39,6 +39,27 @@ Early development. Proof of concept findings:
 - Lua `print` doesn't reach the game log; `sm.log.info` does (from scripts
   the game actually loads from disk).
 
+## Images for mods
+
+Game scripts can only write JSON, so a mod that needs a picture made at
+runtime (a map of the world it just generated, say) saves an image request
+and SMM turns it into a PNG while the game runs. A request is a `.json` file
+in a `SmmImages` folder of an instance's content folder, e.g. saved with
+`sm.json.save( request, "$SURVIVAL_DATA/SmmImages/map.json" )`:
+
+```json
+{ "smm_image": 1, "output": "map.png", "width": 2, "height": 1,
+  "encoding": "rgb444-b64", "rows": ["//AA"] }
+```
+
+`rows` run top to bottom, 2 base64 characters per pixel (4 bits each of red,
+green and blue). SMM checks every 2 seconds, writes the PNG next to the
+request (the game loads it by its full path, e.g. the texture
+`$SURVIVAL_DATA/SmmImages/map.png`) and then writes `map.done.json`; a
+request it can't convert gets `map.error.txt` with the reason. A request that
+changes later is converted again. The game only sees files that existed when
+it started, so an image made during a session shows from the next start on.
+
 ## Building
 
 ```

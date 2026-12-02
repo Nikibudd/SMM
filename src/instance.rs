@@ -230,6 +230,9 @@ fn reset_raw_bundle(cache: &Path, shared: &Path, vanilla: bool, guard: &Guard) -
 
 /// Creates an instance's `Cache`: a real folder with `PER_INSTANCE_CACHE`
 /// copied from the shared cache and every other subfolder a junction to it.
+/// Where junctions can't be made (Wine has no `mklink /J`), the subfolder is
+/// built from hardlinks to the shared files instead: still no extra disk
+/// space, and `remove_tree` only removes the links.
 fn make_instance_cache(cache: &Path, shared: &Path) -> Result<()> {
     std::fs::create_dir_all(cache)?;
     for entry in std::fs::read_dir(shared)? {
@@ -241,8 +244,11 @@ fn make_instance_cache(cache: &Path, shared: &Path) -> Result<()> {
         let target = cache.join(&name);
         if PER_INSTANCE_CACHE.iter().any(|p| name.eq_ignore_ascii_case(p)) {
             copy_tree(&entry.path(), &target)?;
-        } else {
-            link_dir(&target, &entry.path())?;
+        } else if let Err(junction_err) = link_dir(&target, &entry.path()) {
+            remove_tree(&target)?;
+            mirror_entry(&entry.path(), &target).with_context(|| {
+                format!("Couldn't link {} (junction failed: {junction_err:#})", target.display())
+            })?;
         }
     }
     Ok(())
@@ -516,7 +522,11 @@ mod tests {
         assert_eq!(t.read(r"smm\instances\test\Release\steam_appid.txt"), "387990");
         let is_link = |rel: &str| std::fs::symlink_metadata(inst.join(rel)).unwrap().file_type().is_symlink();
         assert!(!is_link("Cache"), "Cache is a real folder");
-        assert!(is_link(r"Cache\Shaders"), "big cache folders are shared");
+        let shares = |rel: &str| same_file(&inst.join(r"Cache").join(rel), &dirs.cache().join(rel)).unwrap();
+        assert!(
+            is_link(r"Cache\Shaders") || shares(r"Shaders\shaders.sbc"),
+            "big cache folders are shared (a junction, or hardlinks where junctions can't be made)"
+        );
         assert_eq!(t.read(r"smm\instances\test\Cache\Shaders\shaders.sbc"), "shaders");
         assert!(!is_link(r"Cache\Bundle"), "Bundle is per instance");
         assert_eq!(t.read(r"smm\instances\test\Cache\Bundle\core_physics.cbo"), "physics");
