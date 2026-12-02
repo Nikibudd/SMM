@@ -29,12 +29,24 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(deserialize_with = "whole_number")]
     smm_image: u32,
     output: String,
+    #[serde(deserialize_with = "whole_number")]
     width: u32,
+    #[serde(deserialize_with = "whole_number")]
     height: u32,
     encoding: String,
     rows: Vec<String>,
+}
+
+/// Lua numbers are floats, so `sm.json.save` writes `896` as `896.0`.
+fn whole_number<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    let v = f64::deserialize(d)?;
+    if v.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&v) {
+        return Err(serde::de::Error::custom(format!("expected a whole number, got {v}")));
+    }
+    Ok(v as u32)
 }
 
 /// Where the PNGs of an instance go.
@@ -237,6 +249,23 @@ mod tests {
         assert!(t.read(r"inst\Survival\SmmImages\junk.error.txt").contains("isn't an image request"));
         assert!(!t.path("evil.png").exists());
         assert!(!t.path(r"inst\Data\Gui\SmmImages\short.png").exists());
+    }
+
+    #[test]
+    fn accepts_numbers_written_as_floats() {
+        // What sm.json.save writes: every number is a float.
+        let t = TestDir::new("images-floats");
+        t.write(
+            r"inst\Survival\SmmImages\lua.json",
+            r#"{ "encoding" : "rgb444-b64", "height" : 1.0, "output" : "lua.png", "rows" : [ "//" ], "smm_image" : 1.0, "width" : 1.0 }"#,
+        );
+        assert_eq!(convert_instance(&t.path("inst")).len(), 1);
+        t.write(
+            r"inst\Survival\SmmImages\half.json",
+            r#"{ "encoding" : "rgb444-b64", "height" : 1.5, "output" : "half.png", "rows" : [ "//" ], "smm_image" : 1, "width" : 1 }"#,
+        );
+        assert!(convert_instance(&t.path("inst")).is_empty());
+        assert!(t.read(r"inst\Survival\SmmImages\half.error.txt").contains("whole number"));
     }
 
     #[test]
