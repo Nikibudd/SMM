@@ -13,16 +13,19 @@
 //!
 //! `rows` run top to bottom; with `rgb444-b64` every pixel is 2 base64
 //! characters holding 4 bits each of red, green and blue. SMM writes the PNG
-//! to `Data\Gui\SmmImages\<output>` in the instance (a folder the game finds
-//! textures in, so the mod uses the texture name `SmmImages\<output>`), then
-//! `<request>.done.json` next to the request so scripts can tell it's ready.
-//! A request it can't convert gets a `<request>.error.txt` instead.
+//! next to the request (the game loads it by its full path, e.g. the texture
+//! `$SURVIVAL_DATA/SmmImages/<output>`), then `<request>.done.json` so
+//! scripts can tell it's ready. A request it can't convert gets a
+//! `<request>.error.txt` instead.
+//!
+//! The game only sees files that existed when it started, so an image made
+//! during a session shows from the next start on.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// Folder name that holds requests, and the output folder under `Data\Gui`.
+/// Folder name that holds requests and their PNGs.
 pub const FOLDER: &str = "SmmImages";
 const MAX_SIZE: u32 = 8192;
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -49,11 +52,6 @@ fn whole_number<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
     Ok(v as u32)
 }
 
-/// Where the PNGs of an instance go.
-pub fn output_dir(instance: &Path) -> PathBuf {
-    instance.join("Data").join("Gui").join(FOLDER)
-}
-
 /// Converts every new or changed request in the instance. Returns the PNGs
 /// written; a request that fails gets an `.error.txt` and doesn't stop the rest.
 pub fn convert_instance(instance: &Path) -> Vec<PathBuf> {
@@ -67,7 +65,7 @@ pub fn convert_instance(instance: &Path) -> Vec<PathBuf> {
             if !is_request(&path) || is_done(&path) {
                 continue;
             }
-            match convert(&path, &output_dir(instance)) {
+            match convert(&path) {
                 Ok(png) => written.push(png),
                 Err(e) => {
                     let _ = std::fs::write(path.with_extension("error.txt"), format!("{e:#}\n"));
@@ -107,20 +105,20 @@ fn is_done(request: &Path) -> bool {
     }
 }
 
-/// Converts one request into a PNG in `out_dir`, then marks it done.
-pub fn convert(request: &Path, out_dir: &Path) -> Result<PathBuf> {
+/// Converts one request into a PNG next to it, then marks it done.
+pub fn convert(request: &Path) -> Result<PathBuf> {
+    let out_dir = request.parent().expect("a request is in a folder");
     let text = std::fs::read_to_string(request).with_context(|| format!("Couldn't read {}", request.display()))?;
     let req: Request = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("{} isn't an image request", request.display()))?;
     let pixels = decode(&req)?;
 
-    std::fs::create_dir_all(out_dir)?;
     let png = out_dir.join(&req.output);
     let tmp = out_dir.join(format!("{}.tmp", req.output));
     write_png(&tmp, req.width, req.height, &pixels).with_context(|| format!("Couldn't write {}", png.display()))?;
     std::fs::rename(&tmp, &png).with_context(|| format!("Couldn't write {}", png.display()))?;
 
-    let done = serde_json::json!({ "output": req.output, "texture": format!("{FOLDER}/{}", req.output) });
+    let done = serde_json::json!({ "output": req.output });
     std::fs::write(request.with_extension("done.json"), serde_json::to_string_pretty(&done)?)?;
     let _ = std::fs::remove_file(request.with_extension("error.txt"));
     Ok(png)
@@ -206,20 +204,20 @@ mod tests {
     }
 
     #[test]
-    fn converts_a_request_into_the_gui_folder() {
+    fn converts_a_request_into_a_png_next_to_it() {
         let t = TestDir::new("images-convert");
         // "//" = r15 g15 b15 (white), "AA" = black, "8A" = r15 g0 b0, "AP" = b15.
         t.write(r"inst\Survival\SmmImages\map.json", &request("map.png", 2, &["//AA", "8AAP"]));
 
         let written = convert_instance(&t.path("inst"));
-        let png = t.path(r"inst\Data\Gui\SmmImages\map.png");
+        let png = t.path(r"inst\Survival\SmmImages\map.png");
         assert_eq!(written, vec![png.clone()]);
         let (w, h, px) = read_png(&png);
         assert_eq!((w, h), (2, 2));
         assert_eq!(px, vec![255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255]);
 
         let done: serde_json::Value = serde_json::from_str(&t.read(r"inst\Survival\SmmImages\map.done.json")).unwrap();
-        assert_eq!(done["texture"], "SmmImages/map.png");
+        assert_eq!(done["output"], "map.png");
 
         // Up to date: nothing to do the second time.
         assert!(convert_instance(&t.path("inst")).is_empty());
@@ -248,7 +246,7 @@ mod tests {
         assert!(t.read(r"inst\Survival\SmmImages\short.error.txt").contains("row 0 has 2 characters"));
         assert!(t.read(r"inst\Survival\SmmImages\junk.error.txt").contains("isn't an image request"));
         assert!(!t.path("evil.png").exists());
-        assert!(!t.path(r"inst\Data\Gui\SmmImages\short.png").exists());
+        assert!(!t.path(r"inst\Survival\SmmImages\short.png").exists());
     }
 
     #[test]

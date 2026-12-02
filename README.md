@@ -53,12 +53,12 @@ in a `SmmImages` folder of an instance's content folder, e.g. saved with
 ```
 
 `rows` run top to bottom, 2 base64 characters per pixel (4 bits each of red,
-green and blue). SMM checks every 2 seconds, writes the PNG to
-`Data\Gui\SmmImages\<output>` in the instance (the game finds textures there,
-so the mod uses the texture name `SmmImages/<output>`) and then writes
-`map.done.json` next to the request; a request it can't convert gets
-`map.error.txt` with the reason. A request that changes later is converted
-again.
+green and blue). SMM checks every 2 seconds, writes the PNG next to the
+request (the game loads it by its full path, e.g. the texture
+`$SURVIVAL_DATA/SmmImages/map.png`) and then writes `map.done.json`; a
+request it can't convert gets `map.error.txt` with the reason. A request that
+changes later is converted again. The game only sees files that existed when
+it started, so an image made during a session shows from the next start on.
 
 ## Building
 
