@@ -12,7 +12,10 @@
 //! ```
 //!
 //! `rows` run top to bottom; with `rgb444-b64` every pixel is 2 base64
-//! characters holding 4 bits each of red, green and blue. SMM writes the PNG
+//! characters holding 4 bits each of red, green and blue. An optional
+//! `"scale": n` (1 to 8) writes every pixel as an n x n block, so the game's
+//! texture filtering only softens the block edges and a zoomed-in image stays
+//! crisp instead of blurry. SMM writes the PNG
 //! next to the request (the game loads it by its full path, e.g. the texture
 //! `$SURVIVAL_DATA/SmmImages/<output>`), then `<request>.done.json` so
 //! scripts can tell it's ready. A request it can't convert gets a
@@ -41,6 +44,12 @@ struct Request {
     height: u32,
     encoding: String,
     rows: Vec<String>,
+    #[serde(default = "one", deserialize_with = "whole_number")]
+    scale: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// Lua numbers are floats, so `sm.json.save` writes `896` as `896.0`.
@@ -112,10 +121,11 @@ pub fn convert(request: &Path) -> Result<PathBuf> {
     let req: Request = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("{} isn't an image request", request.display()))?;
     let pixels = decode(&req)?;
+    let (width, height, pixels) = upscale(req.width, req.height, pixels, req.scale);
 
     let png = out_dir.join(&req.output);
     let tmp = out_dir.join(format!("{}.tmp", req.output));
-    write_png(&tmp, req.width, req.height, &pixels).with_context(|| format!("Couldn't write {}", png.display()))?;
+    write_png(&tmp, width, height, &pixels).with_context(|| format!("Couldn't write {}", png.display()))?;
     std::fs::rename(&tmp, &png).with_context(|| format!("Couldn't write {}", png.display()))?;
 
     let done = serde_json::json!({ "output": req.output });
@@ -138,6 +148,17 @@ fn decode(req: &Request) -> Result<Vec<u8>> {
     }
     if req.width == 0 || req.height == 0 || req.width > MAX_SIZE || req.height > MAX_SIZE {
         bail!("image size {}x{} must be 1..={MAX_SIZE} on each side", req.width, req.height);
+    }
+    if !(1..=8).contains(&req.scale) {
+        bail!("scale must be 1..=8, got {}", req.scale);
+    }
+    if req.width * req.scale > MAX_SIZE || req.height * req.scale > MAX_SIZE {
+        bail!(
+            "image size {}x{} at scale {} is over {MAX_SIZE} on a side",
+            req.width,
+            req.height,
+            req.scale
+        );
     }
     if req.encoding != "rgb444-b64" {
         bail!("unknown encoding {:?} (expected \"rgb444-b64\")", req.encoding);
@@ -168,6 +189,22 @@ fn decode(req: &Request) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+/// Repeats every RGB pixel as a `scale` x `scale` block (nearest neighbour).
+fn upscale(width: u32, height: u32, rgb: Vec<u8>, scale: u32) -> (u32, u32, Vec<u8>) {
+    if scale == 1 {
+        return (width, height, rgb);
+    }
+    let (w, s) = (width as usize, scale as usize);
+    let mut out = Vec::with_capacity(rgb.len() * s * s);
+    for row in rgb.chunks_exact(w * 3) {
+        let wide: Vec<u8> = row.chunks_exact(3).flat_map(|px| px.iter().copied().cycle().take(3 * s)).collect();
+        for _ in 0..s {
+            out.extend_from_slice(&wide);
+        }
+    }
+    (width * scale, height * scale, out)
 }
 
 fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
@@ -264,6 +301,38 @@ mod tests {
         );
         assert!(convert_instance(&t.path("inst")).is_empty());
         assert!(t.read(r"inst\Survival\SmmImages\half.error.txt").contains("whole number"));
+    }
+
+    #[test]
+    fn scale_writes_blocks_of_pixels() {
+        let t = TestDir::new("images-scale");
+        let mut req: serde_json::Value = serde_json::from_str(&request("big.png", 2, &["8AAP"])).unwrap();
+        req["scale"] = serde_json::json!(3.0);
+        t.write(r"inst\Survival\SmmImages\big.json", &req.to_string());
+
+        assert_eq!(convert_instance(&t.path("inst")).len(), 1);
+        let (w, h, px) = read_png(&t.path(r"inst\Survival\SmmImages\big.png"));
+        assert_eq!((w, h), (6, 3));
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let row: Vec<u8> = [red, red, red, blue, blue, blue].concat();
+        assert_eq!(px, [row.clone(), row.clone(), row].concat());
+    }
+
+    #[test]
+    fn scale_is_limited() {
+        let t = TestDir::new("images-scale-limit");
+        let mut req: serde_json::Value = serde_json::from_str(&request("x.png", 1, &["AA"])).unwrap();
+        req["scale"] = serde_json::json!(9);
+        t.write(r"inst\Survival\SmmImages\nine.json", &req.to_string());
+        req["scale"] = serde_json::json!(8);
+        req["width"] = serde_json::json!(1100);
+        req["rows"] = serde_json::json!(["AA".repeat(1100)]);
+        t.write(r"inst\Survival\SmmImages\wide.json", &req.to_string());
+
+        assert!(convert_instance(&t.path("inst")).is_empty());
+        assert!(t.read(r"inst\Survival\SmmImages\nine.error.txt").contains("scale must be 1..=8"));
+        assert!(t.read(r"inst\Survival\SmmImages\wide.error.txt").contains("over 8192"));
     }
 
     #[test]
