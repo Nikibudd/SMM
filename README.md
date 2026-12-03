@@ -53,7 +53,8 @@ in a `SmmImages` folder of an instance's content folder, e.g. saved with
 ```
 
 `rows` run top to bottom, 2 base64 characters per pixel (4 bits each of red,
-green and blue). SMM checks every 2 seconds, writes the PNG next to the
+green and blue). An optional `"scale": n` (1 to 8) writes each pixel as an
+n x n block, so a zoomed-in image stays crisp instead of blurry. SMM checks every 2 seconds, writes the PNG next to the
 request (the game loads it by its full path, e.g. the texture
 `$SURVIVAL_DATA/SmmImages/map.png`) and then writes `map.done.json`; a
 request it can't convert gets `map.error.txt` with the reason. A request that
