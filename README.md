@@ -57,7 +57,7 @@ green and blue). An optional `"scale": n` (1 to 8) writes each pixel as an
 n x n block, so a zoomed-in image stays crisp instead of blurry. While a game it started runs, SMM checks every second; it writes the PNG next to the
 request (the game loads it by its full path, e.g. the texture
 `$SURVIVAL_DATA/SmmImages/map.png`) and then writes `map.done.json`; a
-request it can't convert gets `map.error.txt` with the reason. A request that
+request it can't convert gets `map.error.txt` with the reason. JSON files without `smm_image` (a mod's own settings, say) are left alone. A request that
 changes later is converted again. The game only loads textures from files
 that existed when it started, so a plain request's image shows from the next
 start on.
