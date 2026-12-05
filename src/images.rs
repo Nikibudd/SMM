@@ -21,11 +21,22 @@
 //! scripts can tell it's ready. A request it can't convert gets a
 //! `<request>.error.txt` instead.
 //!
-//! The game only sees files that existed when it started, so an image made
-//! during a session shows from the next start on.
+//! The game only loads textures from files that existed when it started,
+//! so a plain request's image shows from the next start on. A request with
+//! `"slot": true` can be shown in the same session: at launch SMM puts
+//! placeholder PNGs into `SmmImages\slots` (`slot_4608x3584_0.png`, ...), and
+//! the game reads a texture's pixels only when it first draws it, but takes
+//! its size from the file at start. So slots come in the sizes mods ask for
+//! (`image_slots` in mod.json); SMM puts the finished image into a free slot,
+//! resized (nearest neighbour) if no free slot has its size, and then writes
+//! `<request>.ready.json` (a new file: `sm.json.open` caches files it has
+//! read, but sees new ones), e.g. `{ "slot": "slots/slot_4608x3584_0.png",
+//! "width": 4608, "height": 3584 }`. A slot the game has drawn keeps its
+//! texture for the session, so every slot is used once per session, and a
+//! request gets one slot per session.
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Folder name that holds requests and their PNGs.
@@ -46,7 +57,24 @@ struct Request {
     rows: Vec<String>,
     #[serde(default = "one", deserialize_with = "whole_number")]
     scale: u32,
+    /// Also show it in this session, through a slot.
+    #[serde(default)]
+    slot: bool,
 }
+
+/// Slots of one size, per `SmmImages` folder (`image_slots` in mod.json).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotSpec {
+    pub count: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Slots every instance gets, for mods that don't say.
+const DEFAULT_SLOTS: SlotSpec = SlotSpec { count: 8, width: 1024, height: 1024 };
+/// The most slots per size.
+const MAX_SLOTS: u32 = 64;
+const SLOTS: &str = "slots";
 
 fn one() -> u32 {
     1
@@ -85,24 +113,32 @@ pub fn convert_instance(instance: &Path) -> Vec<PathBuf> {
     written
 }
 
-/// Converts the requests of every instance in `instances`.
-pub fn convert_all(instances: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(instances) else { return Vec::new() };
-    entries.flatten().filter(|e| e.path().is_dir()).flat_map(|e| convert_instance(&e.path())).collect()
-}
-
-/// Converts new requests in the background every 2 seconds for as long as
-/// SMM runs, so the game gets its images while it's running.
-pub fn watch(instances: PathBuf) {
-    std::thread::spawn(move || loop {
-        convert_all(&instances);
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    });
+/// Converts the instance's new requests every second while the game process
+/// `pid` runs (`smm watch`, started next to the game), and logs to
+/// `Logs\smm-images.log`.
+pub fn watch_game(instance: &Path, pid: u32) {
+    let log = |line: String| {
+        use std::io::Write;
+        let dir = instance.join("Logs");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("smm-images.log")) {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = writeln!(f, "[{secs}] {line}");
+        }
+    };
+    log(format!("watching for image requests while the game (pid {pid}) runs"));
+    while crate::game::pid_running(pid) {
+        for png in convert_instance(instance) {
+            log(format!("wrote {}", png.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    log("the game has closed".into());
 }
 
 fn is_request(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    name.ends_with(".json") && !name.ends_with(".done.json")
+    name.ends_with(".json") && !name.ends_with(".done.json") && !name.ends_with(".ready.json")
 }
 
 /// Whether the request was converted after it last changed.
@@ -131,7 +167,149 @@ pub fn convert(request: &Path) -> Result<PathBuf> {
     let done = serde_json::json!({ "output": req.output });
     std::fs::write(request.with_extension("done.json"), serde_json::to_string_pretty(&done)?)?;
     let _ = std::fs::remove_file(request.with_extension("error.txt"));
+    if req.slot {
+        fill_slot(request, width, height, &pixels)?;
+    }
     Ok(png)
+}
+
+/// Puts the image into a free slot and writes `<request>.ready.json`. A
+/// request that already has one this session keeps it: the game has cached
+/// that file, so a second one couldn't be seen anyway.
+fn fill_slot(request: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
+    let ready = request.with_extension("ready.json");
+    if ready.exists() {
+        return Ok(());
+    }
+    let dir = request.parent().expect("a request is in a folder");
+    let used = used_slots(dir);
+    let free: Vec<(String, u32, u32)> = std::fs::read_dir(dir.join(SLOTS))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let (w, h) = slot_size(&name)?;
+                    Some((format!("{SLOTS}/{name}"), w, h))
+                })
+                .filter(|(slot, _, _)| !used.contains(slot))
+                .collect()
+        })
+        .unwrap_or_default();
+    let area = |w: u32, h: u32| w as u64 * h as u64;
+    // Its own size, else the smallest that holds it, else the biggest.
+    let pick = free
+        .iter()
+        .find(|(_, w, h)| (*w, *h) == (width, height))
+        .or_else(|| free.iter().filter(|(_, w, h)| *w >= width && *h >= height).min_by_key(|(_, w, h)| area(*w, *h)))
+        .or_else(|| free.iter().max_by_key(|(_, w, h)| area(*w, *h)));
+    let Some((slot, sw, sh)) = pick.cloned() else {
+        bail!("no free image slot in {} (a mod asks for slots with \"image_slots\" in its mod.json)", dir.display());
+    };
+    let target = dir.join(&slot);
+    let tmp = target.with_extension("png.tmp");
+    let pixels = if (sw, sh) == (width, height) { rgb.to_vec() } else { resize(width, height, rgb, sw, sh) };
+    write_png(&tmp, sw, sh, &pixels).with_context(|| format!("Couldn't write {}", target.display()))?;
+    std::fs::rename(&tmp, &target).with_context(|| format!("Couldn't write {}", target.display()))?;
+    let info = serde_json::json!({ "slot": slot, "width": width, "height": height });
+    write_new(&ready, &serde_json::to_string_pretty(&info)?)
+}
+
+/// `slot_4608x3584_0.png` -> (4608, 3584).
+fn slot_size(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix("slot_")?.strip_suffix(".png")?;
+    let (size, _index) = rest.split_once('_')?;
+    let (w, h) = size.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Nearest-neighbour resize of RGB pixels.
+fn resize(width: u32, height: u32, rgb: &[u8], to_w: u32, to_h: u32) -> Vec<u8> {
+    let (w, h, tw, th) = (width as usize, height as usize, to_w as usize, to_h as usize);
+    let mut out = Vec::with_capacity(tw * th * 3);
+    for y in 0..th {
+        let row = &rgb[(y * h / th) * w * 3..][..w * 3];
+        for x in 0..tw {
+            out.extend_from_slice(&row[(x * w / tw) * 3..][..3]);
+        }
+    }
+    out
+}
+
+/// The slots named by this session's `.ready.json` files.
+fn used_slots(dir: &Path) -> std::collections::HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Default::default() };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".ready.json"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .filter_map(|v| v["slot"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Writes a file the game may be polling for in one go, so it never reads
+/// half of it (and caches that).
+fn write_new(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("Couldn't write {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("Couldn't write {}", path.display()))?;
+    Ok(())
+}
+
+/// The slots to make per `SmmImages` folder for these (enabled) mods: the
+/// default ones plus what each mod asks for, per size.
+pub fn slot_specs<'a>(mods: impl IntoIterator<Item = &'a crate::mods::Mod>) -> Vec<SlotSpec> {
+    let mut specs: Vec<SlotSpec> = vec![DEFAULT_SLOTS];
+    for spec in mods.into_iter().flat_map(|m| m.manifest.image_slots.iter()) {
+        if spec.width == 0 || spec.height == 0 || spec.width > MAX_SIZE || spec.height > MAX_SIZE {
+            continue;
+        }
+        match specs.iter_mut().find(|s| (s.width, s.height) == (spec.width, spec.height)) {
+            Some(s) => s.count += spec.count,
+            None => specs.push(spec.clone()),
+        }
+    }
+    for s in &mut specs {
+        s.count = s.count.min(MAX_SLOTS);
+    }
+    specs
+}
+
+/// Before a game start: fresh placeholder slots in every `SmmImages` folder
+/// of the instance, and no `.ready.json` from the last session.
+pub fn prepare_slots(instance: &Path, specs: &[SlotSpec]) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(instance) else { return Ok(()) };
+    let mut placeholders: Vec<Vec<u8>> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path().join(FOLDER);
+        let Ok(files) = std::fs::read_dir(&dir) else { continue };
+        for file in files.flatten() {
+            if file.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".ready.json") {
+                std::fs::remove_file(file.path()).with_context(|| format!("Couldn't remove {}", file.path().display()))?;
+            }
+        }
+        let slots = dir.join(SLOTS);
+        if slots.is_dir() {
+            std::fs::remove_dir_all(&slots).with_context(|| format!("Couldn't clear {}", slots.display()))?;
+        }
+        std::fs::create_dir_all(&slots)?;
+        for (k, spec) in specs.iter().enumerate() {
+            if placeholders.len() <= k {
+                // Plain grey: a few KB even when big.
+                let tmp = slots.join("placeholder.tmp");
+                let n = spec.width as usize * spec.height as usize * 3;
+                write_png(&tmp, spec.width, spec.height, &vec![128u8; n])?;
+                placeholders.push(std::fs::read(&tmp)?);
+                std::fs::remove_file(&tmp)?;
+            }
+            for i in 0..spec.count {
+                let name = format!("slot_{}x{}_{i}.png", spec.width, spec.height);
+                std::fs::write(slots.join(name), &placeholders[k])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The request's pixels as RGB bytes, top row first.
@@ -335,10 +513,103 @@ mod tests {
         assert!(t.read(r"inst\Survival\SmmImages\wide.error.txt").contains("over 8192"));
     }
 
+    fn slot_request(output: &str, width: u32, rows: &[&str]) -> String {
+        let mut req: serde_json::Value = serde_json::from_str(&request(output, width, rows)).unwrap();
+        req["slot"] = serde_json::json!(true);
+        req.to_string()
+    }
+
+    fn ready(t: &TestDir, name: &str) -> serde_json::Value {
+        serde_json::from_str(&t.read(&format!(r"inst\Survival\SmmImages\{name}.ready.json"))).unwrap()
+    }
+
+    #[test]
+    fn a_slot_request_fills_a_free_slot_once_per_session() {
+        let t = TestDir::new("images-slots");
+        let inst = t.path("inst");
+        let images = t.path(r"inst\Survival\SmmImages");
+        t.write(r"inst\Survival\SmmImages\README.txt", "mod file");
+        prepare_slots(&inst, &[SlotSpec { count: 2, width: 2, height: 1 }]).unwrap();
+        assert_eq!(read_png(&images.join(r"slots\slot_2x1_1.png")).0, 2);
+
+        t.write(r"inst\Survival\SmmImages\a.json", &slot_request("a.png", 2, &["//AA"]));
+        t.write(r"inst\Survival\SmmImages\b.json", &slot_request("b.png", 2, &["AA//"]));
+        t.write(r"inst\Survival\SmmImages\c.json", &slot_request("c.png", 2, &["AAAA"]));
+        convert_instance(&inst);
+
+        let (a, b) = (ready(&t, "a"), ready(&t, "b"));
+        assert_ne!(a["slot"], b["slot"]);
+        assert_eq!((a["width"].as_u64(), a["height"].as_u64()), (Some(2), Some(1)));
+        let (_, _, px) = read_png(&images.join(a["slot"].as_str().unwrap()));
+        assert_eq!(px, vec![255, 255, 255, 0, 0, 0]);
+        // Two slots, three requests: the third gets an error, but its PNG is
+        // still made for the next start.
+        assert!(t.read(r"inst\Survival\SmmImages\c.error.txt").contains("no free image slot"));
+        assert!(t.path(r"inst\Survival\SmmImages\c.png").is_file());
+
+        // A changed request is converted again but keeps its slot.
+        let first = t.read(r"inst\Survival\SmmImages\a.ready.json");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let path = t.path(r"inst\Survival\SmmImages\a.json");
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert_eq!(convert_instance(&inst).len(), 1);
+        assert_eq!(t.read(r"inst\Survival\SmmImages\a.ready.json"), first);
+
+        // The next launch: fresh placeholders, no ready files, mod files kept.
+        prepare_slots(&inst, &[SlotSpec { count: 2, width: 2, height: 1 }]).unwrap();
+        assert!(!t.path(r"inst\Survival\SmmImages\a.ready.json").exists());
+        assert_eq!(read_png(&images.join(a["slot"].as_str().unwrap())).2, vec![128; 6]);
+        assert!(t.path(r"inst\Survival\SmmImages\README.txt").is_file());
+        // Content folders without SmmImages get nothing.
+        assert!(!t.path(r"inst\Data\SmmImages").exists());
+    }
+
+    #[test]
+    fn a_slot_of_another_size_gets_the_image_resized() {
+        let t = TestDir::new("images-slot-sizes");
+        let inst = t.path("inst");
+        let images = t.path(r"inst\Survival\SmmImages");
+        t.write(r"inst\Survival\SmmImages\README.txt", "mod file");
+        let specs = [SlotSpec { count: 1, width: 8, height: 8 }, SlotSpec { count: 1, width: 4, height: 2 }];
+        prepare_slots(&inst, &specs).unwrap();
+        // 2x1 fits both; the smaller one is picked, and the image doubled.
+        t.write(r"inst\Survival\SmmImages\a.json", &slot_request("a.png", 2, &["//AA"]));
+        convert_instance(&inst);
+        let a = ready(&t, "a");
+        assert_eq!(a["slot"], "slots/slot_4x2_0.png");
+        let (w, h, px) = read_png(&images.join("slots/slot_4x2_0.png"));
+        assert_eq!((w, h), (4, 2));
+        let row: Vec<u8> = [[255u8; 6].as_slice(), &[0u8; 6]].concat();
+        assert_eq!(px, [row.clone(), row].concat());
+    }
+
+    #[test]
+    fn slot_specs_add_up_per_size() {
+        let m = |slots: Vec<SlotSpec>| crate::mods::Mod {
+            manifest: crate::mods::Manifest {
+                id: "m".into(),
+                name: "m".into(),
+                version: String::new(),
+                author: String::new(),
+                description: String::new(),
+                game_build: None,
+                image_slots: slots,
+            },
+            dir: PathBuf::new(),
+        };
+        let a = m(vec![SlotSpec { count: 2, width: 4608, height: 3584 }]);
+        let b = m(vec![SlotSpec { count: 100, width: 4608, height: 3584 }, SlotSpec { count: 1, width: 9000, height: 1 }]);
+        let specs = slot_specs([&a, &b]);
+        assert_eq!(specs, vec![DEFAULT_SLOTS, SlotSpec { count: MAX_SLOTS, width: 4608, height: 3584 }]);
+    }
+
     #[test]
     fn done_and_error_files_are_not_requests() {
         assert!(is_request(Path::new("map.json")));
         assert!(!is_request(Path::new("map.done.json")));
+        assert!(!is_request(Path::new("map.ready.json")));
+        assert_eq!(slot_size("slot_4608x3584_12.png"), Some((4608, 3584)));
+        assert_eq!(slot_size("placeholder.tmp"), None);
         assert!(!is_request(Path::new("map.error.txt")));
         assert!(!is_request(Path::new("map.png")));
     }

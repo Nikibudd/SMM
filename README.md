@@ -54,12 +54,34 @@ in a `SmmImages` folder of an instance's content folder, e.g. saved with
 
 `rows` run top to bottom, 2 base64 characters per pixel (4 bits each of red,
 green and blue). An optional `"scale": n` (1 to 8) writes each pixel as an
-n x n block, so a zoomed-in image stays crisp instead of blurry. SMM checks every 2 seconds, writes the PNG next to the
+n x n block, so a zoomed-in image stays crisp instead of blurry. While a game it started runs, SMM checks every second; it writes the PNG next to the
 request (the game loads it by its full path, e.g. the texture
 `$SURVIVAL_DATA/SmmImages/map.png`) and then writes `map.done.json`; a
 request it can't convert gets `map.error.txt` with the reason. A request that
-changes later is converted again. The game only sees files that existed when
-it started, so an image made during a session shows from the next start on.
+changes later is converted again. The game only loads textures from files
+that existed when it started, so a plain request's image shows from the next
+start on.
+
+To show it in the same session, add `"slot": true`. When SMM starts the game
+it puts placeholder PNGs into `SmmImages\slots` (the game reads a texture's
+pixels when it first draws it, but takes its size from the file at start),
+and watches for requests for as long as the game runs. It puts the finished
+image into a free slot and then writes `map.ready.json`, e.g.
+`{ "slot": "slots/slot_4608x3584_0.png", "width": 4608, "height": 3584 }`,
+so the mod shows `$SURVIVAL_DATA/SmmImages/` .. `slot`. Poll it with
+`sm.json.open` (it fails until the file exists; once read, the game caches
+it). Every instance gets 8 slots of 1024x1024; a mod that needs other sizes
+asks for them in its `mod.json`:
+
+```json
+"image_slots": [{ "count": 2, "width": 4608, "height": 3584 }]
+```
+
+An image without a free slot of its size goes into the smallest bigger one
+(or the biggest), resized with hard pixel edges, so give its widget the
+`width` and `height` from `map.ready.json`. A slot the game has drawn keeps
+its texture for the session, so each slot is used once per session and a
+request gets one slot per session; use a new request name for a newer image.
 
 ## Building
 
