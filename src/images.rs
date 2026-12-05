@@ -115,7 +115,8 @@ pub fn convert_instance(instance: &Path) -> Vec<PathBuf> {
                 continue;
             }
             match convert(&path) {
-                Ok(png) => written.push(png),
+                Ok(Some(png)) => written.push(png),
+                Ok(None) => {}
                 Err(e) => {
                     let _ = std::fs::write(path.with_extension("error.txt"), format!("{e:#}\n"));
                 }
@@ -150,7 +151,10 @@ pub fn watch_game(instance: &Path, pid: u32) {
 
 fn is_request(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    name.ends_with(".json") && !name.ends_with(".done.json") && !name.ends_with(".ready.json")
+    name.ends_with(".json")
+        && !name.ends_with(".done.json")
+        && !name.ends_with(".ready.json")
+        && !name.ends_with(".b64.json")
 }
 
 /// Whether the request was converted after it last changed.
@@ -162,10 +166,15 @@ fn is_done(request: &Path) -> bool {
     }
 }
 
-/// Converts one request into a PNG next to it, then marks it done.
-pub fn convert(request: &Path) -> Result<PathBuf> {
+/// Converts one request into a PNG next to it, then marks it done. Returns
+/// `None` for a JSON file that isn't meant for SMM (no `smm_image`), e.g. a
+/// mod's own settings in the folder.
+pub fn convert(request: &Path) -> Result<Option<PathBuf>> {
     let out_dir = request.parent().expect("a request is in a folder");
     let text = std::fs::read_to_string(request).with_context(|| format!("Couldn't read {}", request.display()))?;
+    if !text.contains("smm_image") {
+        return Ok(None);
+    }
     let req: Request = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("{} isn't an image request", request.display()))?;
     let pixels = decode(&req)?;
@@ -185,7 +194,7 @@ pub fn convert(request: &Path) -> Result<PathBuf> {
     if req.slot {
         fill_slot(request, width, height, &pixels)?;
     }
-    Ok(png)
+    Ok(Some(png))
 }
 
 /// Puts the image into a free slot and writes `<request>.ready.json`. A
@@ -554,12 +563,14 @@ mod tests {
         let t = TestDir::new("images-bad");
         t.write(r"inst\Survival\SmmImages\escape.json", &request(r"..\..\evil.png", 1, &["AA"]));
         t.write(r"inst\Survival\SmmImages\short.json", &request("short.png", 2, &["AA"]));
-        t.write(r"inst\Survival\SmmImages\junk.json", "{ not json");
+        t.write(r"inst\Survival\SmmImages\junk.json", "{ not json, smm_image");
+        t.write(r"inst\Survival\SmmImages\settings.json", r#"{ "zoom": 2 }"#);
 
         assert!(convert_instance(&t.path("inst")).is_empty());
         assert!(t.read(r"inst\Survival\SmmImages\escape.error.txt").contains("plain .png file name"));
         assert!(t.read(r"inst\Survival\SmmImages\short.error.txt").contains("row 0 has 2 characters"));
         assert!(t.read(r"inst\Survival\SmmImages\junk.error.txt").contains("isn't an image request"));
+        assert!(!t.path(r"inst\Survival\SmmImages\settings.error.txt").exists());
         assert!(!t.path("evil.png").exists());
         assert!(!t.path(r"inst\Survival\SmmImages\short.png").exists());
     }
@@ -704,6 +715,9 @@ mod tests {
         convert_instance(&t.path("host"));
         let b64: serde_json::Value = serde_json::from_str(&t.read(r"host\Survival\SmmImages\a.b64.json")).unwrap();
         assert_eq!((b64["width"].as_u64(), b64["height"].as_u64()), (Some(2), Some(2)));
+        // The .b64.json is output, not a request.
+        convert_instance(&t.path("host"));
+        assert!(!t.path(r"host\Survival\SmmImages\a.b64.error.txt").exists());
 
         let friend = serde_json::json!({
             "smm_image": 1, "output": "a.png", "width": 2, "height": 2, "scale": 2,
@@ -765,6 +779,7 @@ mod tests {
         assert!(is_request(Path::new("map.json")));
         assert!(!is_request(Path::new("map.done.json")));
         assert!(!is_request(Path::new("map.ready.json")));
+        assert!(!is_request(Path::new("map.b64.json")));
         assert_eq!(slot_size("slot_4608x3584_12.png"), Some((4608, 3584)));
         assert_eq!(slot_size("placeholder.tmp"), None);
         assert!(!is_request(Path::new("map.error.txt")));
