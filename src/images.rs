@@ -34,6 +34,12 @@
 //! "width": 4608, "height": 3584 }`. A slot the game has drawn keeps its
 //! texture for the session, so every slot is used once per session, and a
 //! request gets one slot per session.
+//!
+//! For multiplayer, `"b64": true` also writes `<request>.b64.json`: the image
+//! (unscaled) as a PNG in base64 chunks, `{ "width", "height", "chunks" }`,
+//! which a script can read and send to other players, about 8x smaller than
+//! the rows. Their scripts hand it to their SMM as a request with
+//! `"encoding": "png-b64"` and the chunks as `rows`.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,7 +66,13 @@ struct Request {
     /// Also show it in this session, through a slot.
     #[serde(default)]
     slot: bool,
+    /// Also write the PNG as base64 (`<request>.b64.json`).
+    #[serde(default)]
+    b64: bool,
 }
+
+/// Characters per chunk in a `.b64.json` (one network message's worth).
+const B64_CHUNK: usize = 16384;
 
 /// Slots of one size, per `SmmImages` folder (`image_slots` in mod.json).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +169,9 @@ pub fn convert(request: &Path) -> Result<PathBuf> {
     let req: Request = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("{} isn't an image request", request.display()))?;
     let pixels = decode(&req)?;
+    if req.b64 {
+        write_b64(&request.with_extension("b64.json"), req.width, req.height, &pixels)?;
+    }
     let (width, height, pixels) = upscale(req.width, req.height, pixels, req.scale);
 
     let png = out_dir.join(&req.output);
@@ -338,8 +353,10 @@ fn decode(req: &Request) -> Result<Vec<u8>> {
             req.scale
         );
     }
-    if req.encoding != "rgb444-b64" {
-        bail!("unknown encoding {:?} (expected \"rgb444-b64\")", req.encoding);
+    match req.encoding.as_str() {
+        "rgb444-b64" => {}
+        "png-b64" => return decode_png_b64(req),
+        other => bail!("unknown encoding {other:?} (expected \"rgb444-b64\" or \"png-b64\")"),
     }
     if req.rows.len() != req.height as usize {
         bail!("{} rows for a height of {}", req.rows.len(), req.height);
@@ -364,6 +381,89 @@ fn decode(req: &Request) -> Result<Vec<u8>> {
             let g = ((hi & 3) << 2) | (lo >> 4);
             let b = lo & 15;
             out.extend([r * 17, g * 17, b * 17]);
+        }
+    }
+    Ok(out)
+}
+
+/// A `png-b64` request: `rows` are base64 chunks of one PNG of the request's size.
+fn decode_png_b64(req: &Request) -> Result<Vec<u8>> {
+    let bytes = base64_decode(&req.rows.concat()).context("the rows aren't base64")?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("the rows aren't a PNG")?;
+    let mut buf = vec![0; reader.output_buffer_size().context("the PNG is too big")?];
+    let info = reader.next_frame(&mut buf).context("the rows aren't a PNG")?;
+    if (info.width, info.height) != (req.width, req.height) {
+        bail!("the PNG is {}x{}, not {}x{}", info.width, info.height, req.width, req.height);
+    }
+    buf.truncate(info.buffer_size());
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => bail!("unexpected palette PNG"),
+    };
+    Ok(buf
+        .chunks_exact(channels)
+        .flat_map(|px| if channels < 3 { [px[0], px[0], px[0]] } else { [px[0], px[1], px[2]] })
+        .collect())
+}
+
+/// The image as a PNG in base64 chunks, for scripts to send to other players.
+fn write_b64(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::High);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgb)?;
+        writer.finish()?;
+    }
+    let text = base64_encode(&bytes);
+    // Base64 is ASCII, so byte chunks are whole characters.
+    let chunks: Vec<&str> = text.as_bytes().chunks(B64_CHUNK).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    let json = serde_json::json!({ "width": width, "height": height, "chunks": chunks });
+    write_new(path, &json.to_string())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>> {
+    let mut index = [255u8; 256];
+    for (i, &c) in B64.iter().enumerate() {
+        index[c as usize] = i as u8;
+    }
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in text {
+        let v = index[c as usize];
+        if v == 255 {
+            bail!("{:?} isn't a base64 character", c as char);
+        }
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
         }
     }
     Ok(out)
@@ -581,6 +681,63 @@ mod tests {
         assert_eq!((w, h), (4, 2));
         let row: Vec<u8> = [[255u8; 6].as_slice(), &[0u8; 6]].concat();
         assert_eq!(px, [row.clone(), row].concat());
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for bytes in [&b""[..], b"f", b"fo", b"foo", b"foob", b"\xff\x00\x80"] {
+            assert_eq!(base64_decode(&base64_encode(bytes)).unwrap(), bytes);
+        }
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert!(base64_decode("a*b").is_err());
+    }
+
+    #[test]
+    fn a_png_travels_as_base64_and_back() {
+        // The host's request asks for base64; another player's SMM gets the
+        // chunks as a png-b64 request and makes the same image.
+        let t = TestDir::new("images-b64");
+        let mut req: serde_json::Value = serde_json::from_str(&request("a.png", 2, &["//AA", "8AAP"])).unwrap();
+        req["b64"] = serde_json::json!(true);
+        req["scale"] = serde_json::json!(2);
+        t.write(r"host\Survival\SmmImages\a.json", &req.to_string());
+        convert_instance(&t.path("host"));
+        let b64: serde_json::Value = serde_json::from_str(&t.read(r"host\Survival\SmmImages\a.b64.json")).unwrap();
+        assert_eq!((b64["width"].as_u64(), b64["height"].as_u64()), (Some(2), Some(2)));
+
+        let friend = serde_json::json!({
+            "smm_image": 1, "output": "a.png", "width": 2, "height": 2, "scale": 2,
+            "encoding": "png-b64", "rows": b64["chunks"],
+        });
+        t.write(r"friend\Survival\SmmImages\a.json", &friend.to_string());
+        convert_instance(&t.path("friend"));
+        assert_eq!(
+            read_png(&t.path(r"friend\Survival\SmmImages\a.png")),
+            read_png(&t.path(r"host\Survival\SmmImages\a.png"))
+        );
+
+        // Big images come in several chunks.
+        let rows: Vec<String> = (0..64).map(|y| (0..256).map(|x| ["//", "AA", "8A", "AP"][(x * 7 + y * 3) % 4]).collect()).collect();
+        let mut req: serde_json::Value = serde_json::from_str(&request("big.png", 256, &[])).unwrap();
+        req["rows"] = serde_json::json!(rows);
+        req["height"] = serde_json::json!(64);
+        req["b64"] = serde_json::json!(true);
+        t.write(r"host\Survival\SmmImages\big.json", &req.to_string());
+        convert_instance(&t.path("host"));
+        let b64: serde_json::Value = serde_json::from_str(&t.read(r"host\Survival\SmmImages\big.b64.json")).unwrap();
+        let chunks = b64["chunks"].as_array().unwrap();
+        assert!(chunks.iter().all(|c| c.as_str().unwrap().len() <= B64_CHUNK));
+
+        // A wrong size or junk is an error.
+        let mut bad = friend.clone();
+        bad["width"] = serde_json::json!(3);
+        t.write(r"friend\Survival\SmmImages\bad.json", &bad.to_string());
+        bad["width"] = serde_json::json!(2);
+        bad["rows"] = serde_json::json!(["AAAA"]);
+        t.write(r"friend\Survival\SmmImages\junk.json", &bad.to_string());
+        convert_instance(&t.path("friend"));
+        assert!(t.read(r"friend\Survival\SmmImages\bad.error.txt").contains("not 3x2"));
+        assert!(t.read(r"friend\Survival\SmmImages\junk.error.txt").contains("aren't a PNG"));
     }
 
     #[test]

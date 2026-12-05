@@ -83,6 +83,14 @@ An image without a free slot of its size goes into the smallest bigger one
 its texture for the session, so each slot is used once per session and a
 request gets one slot per session; use a new request name for a newer image.
 
+For multiplayer, `"b64": true` also writes `map.b64.json`: the image
+(unscaled) as a PNG in base64 chunks of 16384 characters,
+`{ "width": 2304, "height": 1792, "chunks": [...] }`. A server script can
+read it and send the chunks to other players (a terrain map is about 4x
+smaller that way than as rows), and their scripts save it as a request with
+`"encoding": "png-b64"` and the chunks as `rows` (plus `scale` and `slot` as
+usual), which their SMM just unpacks.
+
 ## Building
 
 ```
