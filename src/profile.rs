@@ -185,15 +185,61 @@ pub fn duplicate(dirs: &Dirs, name: &str, new: &str) -> Result<()> {
     p.save(&dirs.profiles())
 }
 
-/// Deletes a profile and its game copy.
+/// Prefix of game copies being deleted, in `instances`.
+const DELETING: &str = ".deleting-";
+
+/// Deletes a profile. Its game copy (~41,000 hardlinks, which take a while
+/// to remove) is only renamed to `instances\.deleting-…`, which is instant;
+/// `purge_deleted` removes it (the window does that in the background).
 pub fn delete(dirs: &Dirs, name: &str) -> Result<()> {
     check_name(name)?;
-    crate::instance::remove_tree(&dirs.instance(name))?;
+    let inst = dirs.instance(name);
+    if std::fs::symlink_metadata(&inst).is_ok() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let trash = dirs.instances().join(format!("{DELETING}{nanos}"));
+        std::fs::rename(&inst, &trash)
+            .with_context(|| format!("Couldn't delete the game copy of \"{name}\" (is the game running from it?)"))?;
+    }
     let file = path(&dirs.profiles(), name);
     if file.exists() {
         std::fs::remove_file(file)?;
     }
     Ok(())
+}
+
+/// Removes the game copies of deleted profiles, until none are left.
+pub fn purge_deleted(dirs: &Dirs) -> Result<()> {
+    loop {
+        let trash: Vec<PathBuf> = match std::fs::read_dir(dirs.instances()) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(DELETING))
+                .map(|e| e.path())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if trash.is_empty() {
+            return Ok(());
+        }
+        for dir in trash {
+            crate::instance::remove_tree(&dir).with_context(|| format!("Couldn't remove {}", dir.display()))?;
+        }
+    }
+}
+
+/// `purge_deleted` on a background thread, one at a time.
+pub fn purge_deleted_in_background(dirs: &Dirs) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let dirs = dirs.clone();
+    std::thread::spawn(move || {
+        let _ = purge_deleted(&dirs);
+        RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// A free name like "Copy of X" / "Copy of X 2".
@@ -276,7 +322,13 @@ mod tests {
 
         delete(&dirs, "B").unwrap();
         assert_eq!(list(&dirs.profiles()).unwrap(), ["B 2"]);
-        assert!(!t.path(r"smm\instances\B").exists());
+        assert!(!t.path(r"smm\instances\B").exists(), "game copy moved away at once");
+        // A new profile can take the name before the old copy is gone.
+        t.write(r"smm\instances\B\marker", "new");
+        purge_deleted(&dirs).unwrap();
+        assert_eq!(t.read(r"smm\instances\B\marker"), "new");
+        let left: Vec<_> = std::fs::read_dir(dirs.instances()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["B"], "only the new copy is left");
     }
 
     #[test]
