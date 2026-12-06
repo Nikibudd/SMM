@@ -1797,6 +1797,7 @@ name = "smm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "eframe",
  "png",
  "rfd",
