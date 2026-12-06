@@ -47,7 +47,7 @@ SM-DLL-Injector and the SM Mod Loader use, so mods made for those work
 unchanged: just the `.dll` (and its settings file, if it has one).
 
 In a profile with DLL mods, SMM puts its own small loader into the game copy
-as `Releasecruntime140_1.dll` (source: `loader/smm_loader.c`), with the
+as `Release\vcruntime140_1.dll` (source: `loader/smm_loader.c`), with the
 game's own copy next to it as `vcruntime140_1_orig.dll`; the loader passes
 everything through to it. The game loads it at start, and it loads every
 `*.dll` in `Release\DLLModules` (name order) and writes what happened to
