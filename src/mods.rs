@@ -28,6 +28,14 @@ pub struct Manifest {
 pub struct Mod {
     pub manifest: Manifest,
     pub dir: PathBuf,
+    /// Its native code files (`.dll`, `.exe`), relative to the game folder:
+    /// they run with the user's rights, unlike Lua (see `dll`).
+    pub native: Vec<PathBuf>,
+}
+
+/// Whether a mod file is native code.
+pub fn is_native(rel: &Path) -> bool {
+    rel.extension().is_some_and(|x| ["dll", "exe", "asi"].iter().any(|n| x.eq_ignore_ascii_case(n)))
 }
 
 /// Top-level game folders a mod may not touch: SMM manages them itself.
@@ -43,7 +51,9 @@ impl Mod {
         if manifest.id.is_empty() || manifest.id.contains(['/', '\\']) {
             bail!("{}: invalid mod id {:?}", path.display(), manifest.id);
         }
-        Ok(Mod { manifest, dir: dir.to_path_buf() })
+        let mut m = Mod { manifest, dir: dir.to_path_buf(), native: Vec::new() };
+        m.native = m.files().unwrap_or_default().into_iter().filter(|f| is_native(f)).collect();
+        Ok(m)
     }
 
     pub fn id(&self) -> &str {
@@ -110,6 +120,20 @@ pub fn list(dir: &Path) -> Result<Vec<Mod>> {
 mod tests {
     use super::*;
     use crate::testdir::TestDir;
+
+    #[test]
+    fn finds_native_code() {
+        let t = TestDir::new("mods-native");
+        t.write(r"m\mod.json", r#"{ "id": "m", "name": "M" }"#);
+        t.write(r"m\files\Release\DLLModules\Fast.DLL", "");
+        t.write(r"m\files\Release\DLLModules\Fast.ini", "");
+        t.write(r"m\files\Survival\Scripts\a.lua", "");
+        let m = Mod::load(&t.path("m")).unwrap();
+        assert_eq!(m.native, [PathBuf::from(r"Release\DLLModules\Fast.DLL")]);
+        t.write(r"lua\mod.json", r#"{ "id": "lua", "name": "Lua" }"#);
+        t.write(r"lua\files\Survival\Scripts\a.lua", "");
+        assert!(Mod::load(&t.path("lua")).unwrap().native.is_empty());
+    }
 
     #[test]
     fn loads_mods_and_their_files() {

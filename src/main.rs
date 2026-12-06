@@ -11,6 +11,7 @@
 
 mod cli;
 mod dirs;
+mod dll;
 mod game;
 mod icon;
 mod images;
