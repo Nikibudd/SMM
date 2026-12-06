@@ -44,18 +44,22 @@ Early development. Proof of concept findings:
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or
 SM-BetterPaintTool) go in a mod's `files\Release\DLLModules\`, the folder
 SM-DLL-Injector and the SM Mod Loader use, so mods made for those work
-unchanged: just the `.dll` (and its settings file, if it has one), without
-the loader's own `vcruntime140_1.dll`. When SMM starts the game, it loads
-every `*.dll` in the profile's `Release\DLLModules` into the game (name
-order) once the game has started up, before any world loads, and writes
-what happened to `Logs\smm-dll.log` in the profile's folder. Started any
-other way (Steam, the exe), the game runs without them.
+unchanged: just the `.dll` (and its settings file, if it has one).
+
+In a profile with DLL mods, SMM puts its own small loader into the game copy
+as `Releasecruntime140_1.dll` (source: `loader/smm_loader.c`), with the
+game's own copy next to it as `vcruntime140_1_orig.dll`; the loader passes
+everything through to it. The game loads it at start, and it loads every
+`*.dll` in `Release\DLLModules` (name order) and writes what happened to
+`Logs\smm-dll.log` in the profile's folder. Profiles without DLL mods, and
+the real game folder, stay as they are. A mod that brings its own
+`vcruntime140_1.dll` (e.g. the SM Mod Loader) is used instead of SMM's.
+SMM itself never touches the running game: loading the DLLs into it from
+outside, as 0.4.0 did, got SMM removed by Windows Defender (#37).
 
 Unlike Lua mods, DLL mods run native code with your user's rights, and a game
 update can break them. In multiplayer, what each player needs depends on the
-mod (FastPhysics: only the host). A DLL that has to hook the game while it
-is still starting up needs a proxy DLL instead (e.g. Rivet's `version.dll`
-in `files\Release`).
+mod (FastPhysics: only the host).
 
 ## Images for mods
 

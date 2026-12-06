@@ -24,18 +24,16 @@ rfd = "0.18"
 [build-dependencies]
 # Embeds the app icon in the exe.
 winresource = "0.1"
+# Finds the C compiler for the DLL mod loader (loader/).
+cc = "1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
 ]

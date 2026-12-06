@@ -143,7 +143,9 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
     let guard = Guard::new(game);
     guard.check(&dirs.root)?;
     same_volume(&game.dir, &dirs.root)?;
-    let plan = plan(profile, mods)?;
+    let mut plan = plan(profile, mods)?;
+    // DLL mods: SMM's loader and the original runtime DLL (see `dll`).
+    crate::dll::add_loader(&mut plan, game, &dirs.root)?;
     let mut report = Report { cache_copied: sync_cache(game, dirs, &guard)?, ..Default::default() };
 
     let inst = dirs.instance(&profile.name);
