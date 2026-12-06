@@ -125,7 +125,13 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         (Some("watch"), Some(name)) if args.len() == 3 => {
             let pid: u32 = args[2].parse().map_err(|_| anyhow::anyhow!("{USAGE}"))?;
-            crate::images::watch_game(&dirs.instance(name), pid);
+            let instance = dirs.instance(name);
+            // DLL mods load once the game has started up, while images
+            // keep being made.
+            let dll_instance = instance.clone();
+            let dlls = std::thread::spawn(move || crate::dll::load_mods(&dll_instance, pid));
+            crate::images::watch_game(&instance, pid);
+            let _ = dlls.join();
             Ok(())
         }
         _ => bail!("{USAGE}"),
