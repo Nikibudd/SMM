@@ -38,11 +38,12 @@ fn build_loader(out: &std::path::Path) {
     let compiler = cc::Build::new().opt_level(2).get_compiler();
     let mut cmd = compiler.to_command();
     if compiler.is_like_msvc() {
-        // No C runtime at all: the entry point is DllMain itself.
+        // No C runtime at all: the entry point is DllMain itself. The
+        // forwards come from #pragma comment(linker) in the source.
         cmd.args(["/nologo", "/O2", "/GS-", "/LD", "loader/smm_loader.c"])
             .arg(format!("/Fe{}", dll.display()))
             .arg(format!("/Fo{}\\", out.display()))
-            .args(["/link", "/DEF:loader/smm_loader.def", "/NODEFAULTLIB", "/ENTRY:DllMain", "kernel32.lib"]);
+            .args(["/link", "/NODEFAULTLIB", "/ENTRY:DllMain", "kernel32.lib"]);
     } else {
         cmd.args(["-O2", "-shared", "-s", "-static-libgcc", "-o"]).arg(&dll).args(["loader/smm_loader.c", "loader/smm_loader.def"]);
     }

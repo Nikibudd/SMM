@@ -12,6 +12,14 @@
  * allows): it must not need the C++ runtime it stands in for. */
 #include <windows.h>
 
+/* The forwards (smm_loader.def says the same for GNU ld; Microsoft's linker
+ * wants them as /EXPORT options instead). */
+#ifdef _MSC_VER
+#pragma comment(linker, "/EXPORT:__CxxFrameHandler4=vcruntime140_1_orig.__CxxFrameHandler4")
+#pragma comment(linker, "/EXPORT:__NLG_Dispatch2=vcruntime140_1_orig.__NLG_Dispatch2")
+#pragma comment(linker, "/EXPORT:__NLG_Return2=vcruntime140_1_orig.__NLG_Return2")
+#endif
+
 #define MAX_MODS 64
 
 static wchar_t release_dir[MAX_PATH];
