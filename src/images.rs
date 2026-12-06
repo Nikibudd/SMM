@@ -767,6 +767,7 @@ mod tests {
                 image_slots: slots,
             },
             dir: PathBuf::new(),
+            native: Vec::new(),
         };
         let a = m(vec![SlotSpec { count: 2, width: 4608, height: 3584 }]);
         let b = m(vec![SlotSpec { count: 100, width: 4608, height: 3584 }, SlotSpec { count: 1, width: 9000, height: 1 }]);

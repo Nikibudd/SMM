@@ -152,7 +152,18 @@ impl App {
             bits.push(format!("v{}", m.manifest.version));
         }
         let meta = ui.painter().layout_no_wrap(bits.join("  ·  "), egui::FontId::proportional(12.5), MUTED);
+        let meta_w = meta.size().x;
         ui.painter().galley(pos2(tx, icon.top() + 28.0), meta, MUTED);
+        if !m.native.is_empty() {
+            // Native code runs with the user's rights: say so on the card.
+            let tag = ui.painter().layout_no_wrap("NATIVE CODE".into(), egui::FontId::proportional(11.0), ACCENT);
+            let x = if meta_w > 0.0 { tx + meta_w + 10.0 } else { tx };
+            let pill = Rect::from_min_size(pos2(x, icon.top() + 27.0), tag.size() + vec2(12.0, 4.0));
+            if pill.right() < rect.right() - 12.0 {
+                ui.painter().rect_stroke(pill, CornerRadius::same(4), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                ui.painter().galley(pill.min + vec2(6.0, 2.0), tag, ACCENT);
+            }
+        }
 
         let desc = if m.manifest.description.is_empty() { "No description." } else { &m.manifest.description };
         let galley = ui.painter().layout(desc.to_owned(), egui::FontId::proportional(13.0), MUTED, w - 32.0);
@@ -230,6 +241,20 @@ impl App {
             if !m.manifest.description.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&m.manifest.description).color(TEXT).size(14.0));
+            }
+            if !m.native.is_empty() {
+                ui.add_space(12.0);
+                ui.label(spaced("NATIVE CODE", 13.0, 2.0, ACCENT));
+                ui.label(
+                    RichText::new(
+                        "This mod contains programs or DLLs. Unlike Lua mods they aren't sandboxed: they run with your rights                          on this PC, so only use them from authors you trust. A game update can break them.",
+                    )
+                    .color(TEXT)
+                    .size(13.5),
+                );
+                for f in &m.native {
+                    ui.label(RichText::new(f.display().to_string()).color(MUTED).size(12.5));
+                }
             }
             let profiles: Vec<String> = self.profiles.iter().filter(|p| p.contains(m.id())).map(|p| p.name.clone()).collect();
             ui.add_space(12.0);
