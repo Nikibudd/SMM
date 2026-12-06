@@ -3,9 +3,11 @@
 ;
 ; Per-user install (no admin) into %LOCALAPPDATA%\Programs\smm.
 ;
-; Updating: running a newer setup over an existing install replaces it. For
-; in-app updates, run it with /VERYSILENT /SUPPRESSMSGBOXES /NORESTART: it
-; closes the running app, installs, and starts the new version.
+; Updating: running a newer setup over an existing install replaces it.
+;
+; Setup never starts SMM itself (no "Start SMM now", no restart after a silent
+; install): the game bugsplats on start when SMM was started by setup (#23).
+; The user opens SMM from the Start menu.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0-dev"
@@ -54,11 +56,6 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "smm.exe"; Flags: ignorevers
 
 [Icons]
 Name: "{autoprograms}\Scrap Mechanic Mod Manager"; Filename: "{app}\smm.exe"; Comment: "Enable and disable Scrap Mechanic mods"
-
-[Run]
-Filename: "{app}\smm.exe"; Description: "Start SMM now"; Flags: nowait postinstall skipifsilent
-; Silent installs are updates started from the app: bring it back up.
-Filename: "{app}\smm.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM smm.exe"; Flags: runhidden; RunOnceId: "CloseSmm"

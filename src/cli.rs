@@ -10,6 +10,8 @@
 //! smm disable <profile> <mod>...   switch mods off (they stay in the profile)
 //! smm build <profile>              build or update the profile's instance
 //! smm launch <profile>             build it and start Scrap Mechanic from it
+//! smm watch <profile> <pid>         make mods' images while that game runs
+//!                                  (started by launch)
 //! ```
 
 use crate::dirs::Dirs;
@@ -115,9 +117,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("Conflict: {} is changed by {} ({} wins)", rel.display(), ids.join(", "), ids.last().unwrap());
             }
             if cmd == "launch" {
-                crate::launch::start(&dirs, &game, name)?;
+                let slots = crate::images::slot_specs(mods.iter().filter(|m| p.is_enabled(m.id())));
+                crate::launch::start(&dirs, &game, name, &slots)?;
                 println!("Started Scrap Mechanic with profile {name:?}");
             }
+            Ok(())
+        }
+        (Some("watch"), Some(name)) if args.len() == 3 => {
+            let pid: u32 = args[2].parse().map_err(|_| anyhow::anyhow!("{USAGE}"))?;
+            crate::images::watch_game(&dirs.instance(name), pid);
             Ok(())
         }
         _ => bail!("{USAGE}"),

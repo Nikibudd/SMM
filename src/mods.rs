@@ -18,6 +18,10 @@ pub struct Manifest {
     /// The Steam build id the mod was made for, if known.
     #[serde(default)]
     pub game_build: Option<String>,
+    /// Image slots the mod needs per `SmmImages` folder, by size (see
+    /// `images`): `[{ "count": 2, "width": 4608, "height": 3584 }]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_slots: Vec<crate::images::SlotSpec>,
 }
 
 #[derive(Debug, Clone)]

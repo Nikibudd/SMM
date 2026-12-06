@@ -121,7 +121,6 @@ pub struct App {
 impl App {
     fn new(ctx: &egui::Context) -> App {
         let dirs = Dirs::from_env().unwrap_or(Dirs { root: PathBuf::from("SMM") });
-        crate::images::watch(dirs.instances());
         let game = game::find().map_err(|e| format!("{e:#}"));
         let skin = Skin::load(ctx, game.as_ref().ok().map(|g| g.dir.as_path()));
         ctx.all_styles_mut(|style| {
@@ -307,7 +306,8 @@ impl App {
                 }
                 let report = instance::build(&game, &dirs, &profile, &mods)?;
                 send(Task::Progress("STARTING...".into()));
-                crate::launch::start(&dirs, &game, &profile.name)?;
+                let slots = crate::images::slot_specs(mods.iter().filter(|m| profile.is_enabled(m.id())));
+                crate::launch::start(&dirs, &game, &profile.name, &slots)?;
                 if let Ok(mut p) = Profile::load(&dirs.profiles(), &profile.name) {
                     p.last_played = Some(now_secs());
                     let _ = p.save(&dirs.profiles());
