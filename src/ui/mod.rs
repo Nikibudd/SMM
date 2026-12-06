@@ -121,6 +121,8 @@ pub struct App {
 impl App {
     fn new(ctx: &egui::Context) -> App {
         let dirs = Dirs::from_env().unwrap_or(Dirs { root: PathBuf::from("SMM") });
+        // Game copies of profiles deleted while SMM was closing.
+        profile::purge_deleted_in_background(&dirs);
         let game = game::find().map_err(|e| format!("{e:#}"));
         let skin = Skin::load(ctx, game.as_ref().ok().map(|g| g.dir.as_path()));
         ctx.all_styles_mut(|style| {
@@ -539,7 +541,10 @@ impl App {
                         let (ok, cancel) = dialog_buttons(ui, &self.skin, "DELETE", true);
                         if ok || enter {
                             match profile::delete(&self.dirs, name) {
-                                Ok(()) => self.toast(format!("Deleted profile \"{name}\""), false),
+                                Ok(()) => {
+                                    profile::purge_deleted_in_background(&self.dirs);
+                                    self.toast(format!("Deleted profile \"{name}\""), false);
+                                }
                                 Err(e) => self.toast(format!("{e:#}"), true),
                             }
                             self.page = Page::Profiles;
