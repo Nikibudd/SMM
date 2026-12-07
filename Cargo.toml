@@ -13,7 +13,7 @@ panic = "abort"
 strip = true
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] } # clipboard: copy and paste in text fields
 anyhow = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

@@ -4,6 +4,9 @@
 //! smm status                       game folder, build, data folder, Steam
 //! smm mods                         installed mods
 //! smm import <zip or folder>       install a mod into the library
+//! smm add-url <url>                install a mod from a link: a feed
+//!                                  (smm.json, keeps it updatable) or a zip
+//! smm update [<mod>]               update mods installed from a feed
 //! smm profiles                     profiles and their mods
 //! smm new <profile>                create an empty profile
 //! smm enable <profile> <mod>...    add mods / switch them on
@@ -23,6 +26,8 @@ const USAGE: &str = "Usage:
   smm status
   smm mods
   smm import <zip or folder>
+  smm add-url <url>
+  smm update [<mod>]
   smm profiles
   smm new <profile>
   smm enable <profile> <mod>...
@@ -38,6 +43,35 @@ pub fn run(args: &[String]) -> Result<()> {
         (Some("import"), Some(path)) if args.len() == 2 => {
             let got = crate::library::import(&dirs, std::path::Path::new(path), true)?;
             println!("{} {} ({})", if got.replaced { "Updated" } else { "Installed" }, got.name, got.id);
+            Ok(())
+        }
+        (Some("add-url"), Some(url)) if args.len() == 2 => {
+            let d = crate::remote::download(url)?;
+            let got = crate::remote::install(&dirs, &d, true)?;
+            let from = if d.feed.is_some() { " (updates from its feed)" } else { "" };
+            println!("{} {} ({}){from}", if got.replaced { "Updated" } else { "Installed" }, got.name, got.id);
+            Ok(())
+        }
+        (Some("update"), only) if args.len() <= 2 => {
+            let mut any = false;
+            for m in mods::list(&dirs.mods())? {
+                if only.is_some_and(|id| id != m.id()) {
+                    continue;
+                }
+                let Some(url) = crate::remote::feed_of(&m) else { continue };
+                any = true;
+                match crate::remote::check(&m) {
+                    Ok(Some(f)) => {
+                        let got = crate::remote::install(&dirs, &crate::remote::download(&url)?, true)?;
+                        println!("{}: updated {} -> {}", got.id, m.manifest.version, f.version);
+                    }
+                    Ok(None) => println!("{}: up to date ({})", m.id(), m.manifest.version),
+                    Err(e) => println!("{}: couldn't check: {e:#}", m.id()),
+                }
+            }
+            if !any {
+                println!("No mods installed from a feed{}", only.map(|id| format!(" with the id {id:?}")).unwrap_or_default());
+            }
             Ok(())
         }
         (Some("mods"), None) => {
