@@ -21,6 +21,7 @@ mod launch;
 mod library;
 mod mods;
 mod profile;
+mod remote;
 #[cfg(test)]
 mod testdir;
 mod ui;
