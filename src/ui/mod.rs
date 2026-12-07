@@ -129,13 +129,30 @@ pub struct App {
     icons: HashMap<String, Option<TextureHandle>>,
     /// UPDATE NOW was pressed: install as soon as the download is ready.
     applying_update: bool,
-    /// A mod being downloaded (ADD FROM URL, or a mod's UPDATE): what it is,
-    /// and the download with the id of the mod it updates.
-    mod_download: Option<(String, Receiver<Result<(remote::Download, Option<String>), String>>)>,
+    /// The mod being downloaded (ADD FROM URL, or a mod's UPDATE).
+    mod_download: Option<ModDownload>,
+    /// Downloads waiting their turn: (link, id of the mod it updates).
+    mod_queue: Vec<(String, Option<String>)>,
     /// Newer versions named by installed mods' feeds, by mod id.
     mod_updates: HashMap<String, remote::Feed>,
-    mod_updates_rx: Option<Receiver<(String, remote::Feed)>>,
+    /// A feed check under way: per mod, its result.
+    mod_updates_rx: Option<Receiver<Vec<(String, Result<Option<remote::Feed>, String>)>>>,
+    last_mod_check: Instant,
+    /// Wakes the window from worker threads.
+    repaint: egui::Context,
 }
+
+/// A mod download under way.
+struct ModDownload {
+    /// What's shown while it runs (the mod's name or the link).
+    what: String,
+    /// The installed mod it updates, if it's an update.
+    update_of: Option<String>,
+    rx: Receiver<Result<remote::Download, String>>,
+}
+
+/// How often the feeds of mods installed from a link are checked.
+const MOD_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 impl App {
     fn new(ctx: &egui::Context) -> App {
@@ -184,11 +201,14 @@ impl App {
             icons: HashMap::new(),
             applying_update: false,
             mod_download: None,
+            mod_queue: Vec::new(),
             mod_updates: HashMap::new(),
             mod_updates_rx: None,
+            last_mod_check: Instant::now(),
+            repaint: ctx.clone(),
         };
         app.reload();
-        app.check_mod_updates(ctx);
+        app.check_mod_updates();
         let repaint = ctx.clone();
         update::init(move || repaint.request_repaint());
         if let Some(previous) = update::note_version(&app.dirs.root) {
@@ -380,19 +400,39 @@ impl App {
             self.reload();
             self.last_poll = Instant::now() - Duration::from_secs(10);
         }
-        if let Some((_, rx)) = &self.mod_download {
-            if let Ok(r) = rx.try_recv() {
+        if let Some(dl) = &self.mod_download {
+            if let Ok(r) = dl.rx.try_recv() {
+                let update_of = dl.update_of.clone();
                 self.mod_download = None;
                 match r {
-                    Ok((d, update_of)) => self.import_download(d, update_of),
+                    Ok(d) => self.import_download(d, update_of),
                     Err(e) => self.toast(e, true),
                 }
             }
         }
+        // Next queued download, once nothing is asking the user anything.
+        if self.mod_download.is_none() && self.dialog.is_none() && !self.mod_queue.is_empty() {
+            let (url, update_of) = self.mod_queue.remove(0);
+            self.start_mod_download(url, update_of);
+        }
         if let Some(rx) = &self.mod_updates_rx {
-            let found: Vec<(String, remote::Feed)> = rx.try_iter().collect();
-            for (id, feed) in found {
-                self.mod_updates.insert(id, feed);
+            if let Ok(results) = rx.try_recv() {
+                self.mod_updates_rx = None;
+                for (id, r) in results {
+                    match r {
+                        // Still newer than what's installed now (it may have
+                        // been updated while the check ran).
+                        Ok(Some(feed))
+                            if self.mod_by_id(&id).is_some_and(|m| remote::newer(&feed.version, &m.manifest.version)) =>
+                        {
+                            self.mod_updates.insert(id, feed);
+                        }
+                        Ok(_) => {
+                            self.mod_updates.remove(&id);
+                        }
+                        Err(_) => {} // offline: keep what we knew
+                    }
+                }
             }
         }
         if self.last_poll.elapsed() > Duration::from_secs(2) {
@@ -426,39 +466,62 @@ impl App {
 
     /// Downloads a mod from a link in the background (`update_of`: the id
     /// of the installed mod this updates); `poll` imports it when it's done.
-    fn download_mod(&mut self, ctx: &egui::Context, url: String, update_of: Option<String>) {
-        if self.mod_download.is_some() {
-            self.toast("Wait for the current download to finish", true);
+    /// Queued behind a running download, if any.
+    fn download_mod(&mut self, url: String, update_of: Option<String>) {
+        if self.is_updating(update_of.as_deref()) || self.mod_queue.iter().any(|(u, _)| *u == url) {
             return;
         }
+        if self.mod_download.is_some() {
+            self.mod_queue.push((url, update_of));
+        } else {
+            self.start_mod_download(url, update_of);
+        }
+    }
+
+    fn start_mod_download(&mut self, url: String, update_of: Option<String>) {
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        let what = update_of.clone().unwrap_or_else(|| url.clone());
+        let ctx = self.repaint.clone();
+        let what = update_of.as_deref().and_then(|id| self.mod_by_id(id)).map_or_else(|| url.clone(), |m| m.manifest.name.clone());
         std::thread::spawn(move || {
-            let r = remote::download(&url).map(|d| (d, update_of)).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(r);
+            let _ = tx.send(remote::download(&url).map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
         });
-        self.mod_download = Some((what, rx));
+        self.mod_download = Some(ModDownload { what, update_of, rx });
+    }
+
+    /// Downloads and installs the newer version of an installed mod.
+    fn update_mod(&mut self, id: &str) {
+        if let Some(url) = self.mod_by_id(id).and_then(remote::feed_of) {
+            self.download_mod(url, Some(id.to_owned()));
+        }
+    }
+
+    /// Whether an update of that mod is downloading or queued.
+    fn is_updating(&self, id: Option<&str>) -> bool {
+        let Some(id) = id else { return false };
+        self.mod_download.as_ref().is_some_and(|d| d.update_of.as_deref() == Some(id))
+            || self.mod_queue.iter().any(|(_, u)| u.as_deref() == Some(id))
     }
 
     /// Checks the feeds of the mods installed from one, in the background.
-    fn check_mod_updates(&mut self, ctx: &egui::Context) {
+    /// On start, REFRESH and every minute (MOD_CHECK_EVERY).
+    fn check_mod_updates(&mut self) {
+        self.last_mod_check = Instant::now();
+        let installed: Vec<String> = self.mods.iter().map(|m| m.manifest.id.clone()).collect();
+        self.mod_updates.retain(|id, _| installed.contains(id));
+        if self.mod_updates_rx.is_some() {
+            return; // the last check is still running
+        }
         let mods: Vec<Mod> = self.mods.iter().filter(|m| remote::feed_of(m).is_some()).cloned().collect();
-        self.mod_updates.clear();
         if mods.is_empty() {
-            self.mod_updates_rx = None;
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
+        let ctx = self.repaint.clone();
         std::thread::spawn(move || {
-            for m in mods {
-                if let Ok(Some(feed)) = remote::check(&m) {
-                    let _ = tx.send((m.manifest.id.clone(), feed));
-                    ctx.request_repaint();
-                }
-            }
+            let results: Vec<(String, Result<Option<remote::Feed>, String>)> = mods.iter().map(|m| (m.manifest.id.clone(), remote::check(m).map_err(|e| format!("{e:#}")))).collect();
+            let _ = tx.send(results);
+            ctx.request_repaint();
         });
         self.mod_updates_rx = Some(rx);
     }
@@ -525,6 +588,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_secs(2));
         self.install_update_when_ready(&ctx);
+        if self.last_mod_check.elapsed() >= MOD_CHECK_EVERY {
+            self.check_mod_updates();
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         for path in dropped {
@@ -850,7 +916,7 @@ impl App {
                             let link = url.trim().to_owned();
                             match remote::check_url(&link) {
                                 Ok(()) => {
-                                    self.download_mod(ctx, link, None);
+                                    self.download_mod(link, None);
                                     keep = false;
                                 }
                                 Err(e) => self.toast(format!("{e:#}"), true),

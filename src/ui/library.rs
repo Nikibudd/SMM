@@ -31,7 +31,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, &self.skin, "REFRESH", vec2(110.0, 38.0), true).clicked() {
                     self.reload();
-                    self.check_mod_updates(ctx);
+                    self.check_mod_updates();
                 }
                 if secondary_button(ui, &self.skin, "OPEN FOLDER", vec2(140.0, 38.0), true).clicked() {
                     let _ = std::fs::create_dir_all(self.dirs.mods());
@@ -40,7 +40,7 @@ impl App {
                 if secondary_button(ui, &self.skin, "IMPORT FOLDER", vec2(160.0, 38.0), true).clicked() {
                     self.pick_and_import(true);
                 }
-                if secondary_button(ui, &self.skin, "ADD FROM URL", vec2(160.0, 38.0), self.mod_download.is_none()).clicked() {
+                if secondary_button(ui, &self.skin, "ADD FROM URL", vec2(160.0, 38.0), true).clicked() {
                     self.dialog = Some(Dialog::AddUrl(String::new()));
                 }
                 if gold_button(ui, &self.skin, "IMPORT ZIP", vec2(160.0, 44.0), true).clicked() {
@@ -64,9 +64,10 @@ impl App {
         } else {
             ui.label(RichText::new("Mods you've imported. Drop a mod's zip or folder onto the window to add it.").color(MUTED).size(14.0));
         }
-        if let Some((what, _)) = &self.mod_download {
+        if let Some(dl) = &self.mod_download {
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Downloading {what}...")).color(ACCENT).size(13.5));
+            let queued = if self.mod_queue.is_empty() { String::new() } else { format!("  (+{} waiting)", self.mod_queue.len()) };
+            ui.label(RichText::new(format!("Downloading {}...{queued}", dl.what)).color(ACCENT).size(13.5));
         }
         ui.add_space(12.0);
         let mut search = std::mem::take(&mut self.search);
@@ -251,11 +252,10 @@ impl App {
                 }
                 ui.add_space(8.0);
                 let w = ui.available_width();
-                let busy = self.mod_download.is_some();
-                if gold_button(ui, &self.skin, &format!("UPDATE TO {}", feed.version), vec2(w, 40.0), !busy).clicked() {
-                    if let Some(url) = crate::remote::feed_of(m) {
-                        self.download_mod(ctx, url, Some(m.id().to_owned()));
-                    }
+                let updating = self.is_updating(Some(m.id()));
+                let label = if updating { "UPDATING...".to_string() } else { format!("UPDATE TO {}", feed.version) };
+                if gold_button(ui, &self.skin, &label, vec2(w, 40.0), !updating).clicked() {
+                    self.update_mod(m.id());
                 }
                 ui.add_space(14.0);
             }
