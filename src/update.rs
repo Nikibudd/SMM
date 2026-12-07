@@ -5,7 +5,9 @@
 //! names a newer version the user can update from the window:
 //!
 //! * Installed copy: download the installer, check its SHA-256, run it
-//!   silently and quit. The installer replaces the exe and starts it again.
+//!   silently and quit. The installer replaces the exe; it does NOT start
+//!   SMM again (#23: the game crashes when SMM was started by setup), the
+//!   user opens it from the Start menu.
 //! * Portable copy: download the new exe, check it, swap it in for the
 //!   running one (Windows allows renaming a running exe) and restart.
 //!
@@ -294,7 +296,7 @@ fn download(manifest: &Manifest, asset: &Asset) -> Result<PathBuf> {
 
 /// How an update was handed over.
 pub enum Applied {
-    /// The installer is running; quit and let it restart SMM.
+    /// The installer is running; quit (the user reopens SMM, see #23).
     Installer,
     /// The exe was replaced; start it again and quit.
     Replaced,
@@ -374,6 +376,18 @@ mod tests {
         std::fs::write(dir.join("last_version"), "0.0.1").unwrap();
         assert_eq!(note_version(&dir), Some("0.0.1".into()));
         assert_eq!(note_version(&dir), None); // only once
+    }
+
+    /// Setup must never start SMM (#23: the game crashes when SMM was started
+    /// by setup), so the installer has no [Run] section. It came back once by
+    /// copying discord-clip's installer.
+    #[test]
+    fn setup_never_starts_smm() {
+        let iss = include_str!("../installer/smm.iss");
+        assert!(
+            !iss.lines().any(|l| l.trim().eq_ignore_ascii_case("[Run]")),
+            "installer/smm.iss must not have a [Run] section (#23)"
+        );
     }
 
     /// Hits GitHub: `cargo test -- --ignored live`.
