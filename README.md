@@ -135,7 +135,9 @@ SMM checks the latest release's `latest.json` (made by
 `.github/workflows/build.yml`) on start and every 6 hours. When there's a
 newer version, **UPDATE TO x.y.z** appears in the sidebar: it downloads the
 installer (or, for the portable exe, the new exe), checks its SHA-256, runs
-it silently and closes; the installer starts SMM again. The first start
+it silently and closes. Open SMM again from the Start menu: setup never
+starts SMM, because the game crashes when SMM was started by setup (#23).
+The portable exe restarts itself. The first start
 after an update shows what changed. Keep `latest.json`'s shape stable:
 released copies read it (bump `schema` on breaking changes).
 

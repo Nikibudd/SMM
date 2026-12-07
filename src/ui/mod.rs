@@ -967,7 +967,11 @@ impl App {
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("SMM closes, updates and opens again. Your profiles, mods and saves stay as they are.")
+                                    RichText::new(if update::is_installed() {
+                                        "SMM closes and installs the update. Open it again from the Start menu after a few seconds. Your profiles, mods and saves stay as they are."
+                                    } else {
+                                        "SMM closes, updates and opens again. Your profiles, mods and saves stay as they are."
+                                    })
                                         .color(MUTED)
                                         .size(13.5),
                                 );
@@ -999,7 +1003,15 @@ impl App {
                                 let share = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
                                 ui.add(egui::ProgressBar::new(share).show_percentage());
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("SMM restarts by itself when it's done.").color(MUTED).size(13.0));
+                                ui.label(
+                                    RichText::new(if update::is_installed() {
+                                        "Then SMM closes to install it: open it again from the Start menu."
+                                    } else {
+                                        "SMM restarts by itself when it's done."
+                                    })
+                                    .color(MUTED)
+                                    .size(13.0),
+                                );
                             }
                             update::State::Ready { .. } => {
                                 ui.label(RichText::new("Installing...").color(TEXT).size(14.0));
