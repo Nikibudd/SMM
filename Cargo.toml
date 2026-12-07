@@ -20,6 +20,9 @@ serde_json = "1.0.154"
 png = "0.18"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 rfd = "0.18"
+# In-app updates (update.rs): verify the download, compare versions.
+sha2 = "0.11.1"
+semver = "1.0.28"
 
 [build-dependencies]
 # Embeds the app icon in the exe.
@@ -31,6 +34,7 @@ cc = "1"
 version = "0.58"
 features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
