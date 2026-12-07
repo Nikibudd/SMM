@@ -69,6 +69,24 @@ impl App {
             let queued = if self.mod_queue.is_empty() { String::new() } else { format!("  (+{} waiting)", self.mod_queue.len()) };
             ui.label(RichText::new(format!("Downloading {}...{queued}", dl.what)).color(ACCENT).size(13.5));
         }
+        // Installed mods with a newer version in their feed.
+        let mut outdated: Vec<String> = self.mod_updates.keys().filter(|id| self.mod_by_id(id).is_some()).cloned().collect();
+        outdated.sort();
+        if !outdated.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let n = outdated.len();
+                ui.label(RichText::new(format!("{n} mod{} can be updated", if n == 1 { "" } else { "s" })).color(ACCENT).size(14.0));
+                ui.add_space(10.0);
+                let all_busy = outdated.iter().all(|id| self.is_updating(Some(id.as_str())));
+                let label = if all_busy { "UPDATING..." } else if n == 1 { "UPDATE" } else { "UPDATE ALL" };
+                if gold_button(ui, &self.skin, label, vec2(150.0, 32.0), !all_busy).clicked() {
+                    for id in &outdated {
+                        self.update_mod(id);
+                    }
+                }
+            });
+        }
         ui.add_space(12.0);
         let mut search = std::mem::take(&mut self.search);
         search_box(ui, &mut search, "Search mods", 320.0);
