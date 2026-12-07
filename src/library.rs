@@ -73,9 +73,14 @@ pub fn delete(dirs: &Dirs, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A fresh folder per peek: two peeks of zips with the same name (two
+/// downloads, or tests running in parallel) mustn't unpack into one folder.
 fn staging_dir(source: &Path) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
     let name = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    Ok(std::env::temp_dir().join(format!("smm-peek-{}-{name}", std::process::id())))
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    Ok(std::env::temp_dir().join(format!("smm-peek-{}-{n}-{name}", std::process::id())))
 }
 
 fn is_zip(path: &Path) -> bool {
