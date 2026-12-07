@@ -15,6 +15,7 @@ use crate::dirs::Dirs;
 use crate::game::{self, Game};
 use crate::mods::{self, Mod};
 use crate::profile::{self, Profile};
+use crate::update::{self, Applied};
 use crate::{icon, instance};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke,
@@ -79,6 +80,10 @@ enum Dialog {
     Replace { path: PathBuf, id: String, name: String },
     /// Pick the profiles a mod is in.
     AddToProfiles(String),
+    /// A newer SMM is available: update now (#9).
+    Update,
+    /// First start after an update: the version we came from.
+    Updated(String),
 }
 
 enum Task {
@@ -116,6 +121,8 @@ pub struct App {
     game_running: bool,
     last_poll: Instant,
     icons: HashMap<String, Option<TextureHandle>>,
+    /// UPDATE NOW was pressed: install as soon as the download is ready.
+    applying_update: bool,
 }
 
 impl App {
@@ -163,8 +170,14 @@ impl App {
             game_running: false,
             last_poll: Instant::now() - Duration::from_secs(10),
             icons: HashMap::new(),
+            applying_update: false,
         };
         app.reload();
+        let repaint = ctx.clone();
+        update::init(move || repaint.request_repaint());
+        if let Some(previous) = update::note_version(&app.dirs.root) {
+            app.dialog = Some(Dialog::Updated(previous));
+        }
         let open = std::fs::read_to_string(app.dirs.root.join("settings.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
@@ -394,6 +407,7 @@ impl eframe::App for App {
         self.poll();
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_secs(2));
+        self.install_update_when_ready(&ctx);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         for path in dropped {
@@ -462,9 +476,10 @@ impl App {
         }
 
         let bottom = ui.max_rect();
-        let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 150.0), bottom.max);
+        let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 200.0), bottom.max);
         let mut s = ui.new_child(UiBuilder::new().max_rect(status).layout(egui::Layout::bottom_up(Align::Min)));
         s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        self.update_line(&mut s);
         if !self.skin.game_fonts {
             s.label(RichText::new("Game fonts not found: plain look").color(DIM).size(11.0));
         }
@@ -479,6 +494,69 @@ impl App {
             Ok(g) => status_line(&mut s, &format!("Game build {}", g.build_id), true, false),
             Err(_) => status_line(&mut s, "Game not found", false, false),
         };
+    }
+
+    /// Sidebar, above the version: the update state (bottom-up layout, so
+    /// the first item is the lowest).
+    fn update_line(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        match update::status().state {
+            update::State::Available(m) => {
+                let w = ui.available_width();
+                if gold_button(ui, &self.skin, &format!("UPDATE TO {}", m.version), vec2(w, 36.0), true).clicked() {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            update::State::Downloading { done, total, .. } => {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                ui.label(RichText::new(format!("Downloading update {pct}%")).color(ACCENT).size(12.0));
+            }
+            update::State::Ready { .. } => {
+                ui.label(RichText::new("Installing update...").color(ACCENT).size(12.0));
+            }
+            update::State::Failed { manifest: Some(_), .. } => {
+                if profiles::link(ui, "UPDATE FAILED: RETRY").clicked() {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            update::State::Checking => {
+                ui.label(RichText::new("Checking for updates...").color(DIM).size(11.0));
+            }
+            state => {
+                if profiles::link(ui, "CHECK FOR UPDATES").on_hover_text(match state {
+                    update::State::UpToDate => "Up to date",
+                    update::State::Failed { .. } => "The last check failed",
+                    _ => "",
+                })
+                .clicked()
+                {
+                    update::check_now();
+                }
+            }
+        }
+    }
+
+    /// After UPDATE NOW: once the download is verified, hand over to it and
+    /// close (not while a launch is being prepared).
+    fn install_update_when_ready(&mut self, ctx: &egui::Context) {
+        if !self.applying_update || self.busy() {
+            return;
+        }
+        match update::status().state {
+            update::State::Ready { .. } => {
+                self.applying_update = false;
+                match update::apply() {
+                    Ok(Applied::Installer) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(Applied::Replaced) => {
+                        let _ = std::process::Command::new(update::exe_path()).spawn();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.toast(format!("Couldn't install the update: {e:#}"), true),
+                }
+            }
+            update::State::Failed { .. } => self.applying_update = false,
+            _ => {}
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -623,6 +701,85 @@ impl App {
                             keep = false;
                         }
                     }
+                    Dialog::Update => {
+                        ui.label(spaced("UPDATE SMM", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let state = update::status().state;
+                        match &state {
+                            update::State::Available(m) | update::State::Failed { manifest: Some(m), .. } => {
+                                ui.label(
+                                    RichText::new(format!("SMM {} is available. You have {}.", m.version, update::CURRENT))
+                                        .color(TEXT)
+                                        .size(14.0),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("SMM closes, updates and opens again. Your profiles, mods and saves stay as they are.")
+                                        .color(MUTED)
+                                        .size(13.5),
+                                );
+                                if let update::State::Failed { error, .. } = &state {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(format!("Last try failed: {error}")).color(DANGER).size(13.0));
+                                }
+                                ui.add_space(10.0);
+                                if profiles::link(ui, "WHAT'S NEW").clicked() {
+                                    let url = if m.notes_url.is_empty() { update::notes_url(&m.version) } else { m.notes_url.clone() };
+                                    open_url(&url);
+                                }
+                                if self.busy() {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Wait until the game has started.").color(MUTED).size(13.0));
+                                }
+                                ui.add_space(18.0);
+                                let (ok, cancel) = dialog_buttons(ui, &self.skin, "UPDATE NOW", false);
+                                if (ok || enter) && !self.busy() {
+                                    update::start_download();
+                                    self.applying_update = true;
+                                } else if cancel || esc {
+                                    keep = false;
+                                }
+                            }
+                            update::State::Downloading { manifest, done, total } => {
+                                ui.label(RichText::new(format!("Downloading SMM {}...", manifest.version)).color(TEXT).size(14.0));
+                                ui.add_space(10.0);
+                                let share = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                                ui.add(egui::ProgressBar::new(share).show_percentage());
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("SMM restarts by itself when it's done.").color(MUTED).size(13.0));
+                            }
+                            update::State::Ready { .. } => {
+                                ui.label(RichText::new("Installing...").color(TEXT).size(14.0));
+                            }
+                            _ => {
+                                ui.label(RichText::new("No update is waiting right now.").color(MUTED).size(14.0));
+                                ui.add_space(18.0);
+                                let (ok, cancel) = dialog_buttons(ui, &self.skin, "OK", false);
+                                if ok || cancel || enter || esc {
+                                    keep = false;
+                                }
+                            }
+                        }
+                        if keep {
+                            next = Some(Dialog::Update);
+                        }
+                    }
+                    Dialog::Updated(previous) => {
+                        ui.label(spaced("SMM UPDATED", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("SMM is now version {} (was {previous}).", update::CURRENT)).color(TEXT).size(14.0),
+                        );
+                        ui.add_space(10.0);
+                        if profiles::link(ui, "WHAT'S NEW").clicked() {
+                            open_url(&update::notes_url(update::CURRENT));
+                        }
+                        ui.add_space(18.0);
+                        let w = ui.available_width();
+                        if gold_button(ui, &self.skin, "OK", vec2(w.min(140.0), 44.0), true).clicked() || enter || esc {
+                            keep = false;
+                        }
+                    }
                     Dialog::AddToProfiles(id) => {
                         let name = self.mod_by_id(id).map(|m| m.manifest.name.clone()).unwrap_or_else(|| id.clone());
                         ui.label(spaced("ADD TO PROFILES", 20.0, 2.0, TEXT));
@@ -735,6 +892,13 @@ fn status_line(ui: &mut Ui, text: &str, good: bool, neutral_when_bad: bool) {
 }
 
 /// Confirm / Cancel row for dialogs; returns (confirm, cancel).
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+}
+
 fn dialog_buttons(ui: &mut Ui, skin: &Skin, ok: &str, danger: bool) -> (bool, bool) {
     let mut res = (false, false);
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

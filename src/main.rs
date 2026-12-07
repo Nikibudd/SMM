@@ -13,6 +13,7 @@ mod cli;
 mod dirs;
 mod dll;
 mod game;
+mod http;
 mod icon;
 mod images;
 mod instance;
@@ -23,6 +24,7 @@ mod profile;
 #[cfg(test)]
 mod testdir;
 mod ui;
+mod update;
 mod vdf;
 
 fn main() {
