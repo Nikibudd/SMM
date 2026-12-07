@@ -13,13 +13,14 @@
 //! A mod installed from a feed remembers it in `mods\<id>\source.json`; SMM
 //! checks it for a newer version and offers the update.
 //!
-//! Downloads run in-process (ureq), HTTPS only and size-capped.
+//! Downloads run in-process (WinHTTP, `http`), HTTPS only and size-capped.
 
+use crate::dirs::Dirs;
+use crate::library::Imported;
+use crate::mods::Mod;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Largest feed file accepted.
 const MAX_FEED: u64 = 256 * 1024;
@@ -48,11 +49,59 @@ pub struct Source {
 }
 
 /// A downloaded mod zip, waiting to be imported.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Download {
     pub zip: PathBuf,
     /// The feed it came from (URL and contents), if the URL was a feed.
     pub feed: Option<(String, Feed)>,
+}
+
+impl Download {
+    /// Deletes the downloaded zip (after installing it, or when cancelled).
+    pub fn discard(&self) {
+        let _ = std::fs::remove_file(&self.zip);
+    }
+}
+
+/// Reads the mod in a download and checks it's the one its feed names.
+pub fn peek(d: &Download) -> Result<Mod> {
+    let m = crate::library::peek(&d.zip)?;
+    if let Some((url, feed)) = &d.feed {
+        if feed.id != m.id() {
+            bail!("{url} names the mod {:?}, but its zip contains {:?}", feed.id, m.id());
+        }
+    }
+    Ok(m)
+}
+
+/// Installs a download (replacing a mod with the same id only if `replace`)
+/// and remembers its feed, so its updates are found. Deletes the zip.
+pub fn install(dirs: &Dirs, d: &Download, replace: bool) -> Result<Imported> {
+    let result = (|| {
+        peek(d)?;
+        let got = crate::library::import(dirs, &d.zip, replace)?;
+        if let Some((url, _)) = &d.feed {
+            save_source(&dirs.mods().join(&got.id), &Source { feed: url.clone() })?;
+        }
+        Ok(got)
+    })();
+    d.discard();
+    result
+}
+
+/// The feed an installed mod came from, if any.
+pub fn feed_of(m: &Mod) -> Option<String> {
+    load_source(&m.dir).map(|s| s.feed)
+}
+
+/// Checks an installed mod's feed: `Some(feed)` if it names a newer version.
+pub fn check(m: &Mod) -> Result<Option<Feed>> {
+    let Some(url) = feed_of(m) else { return Ok(None) };
+    let feed = fetch_feed(&url)?;
+    if feed.id != m.id() {
+        bail!("{url} is now the feed of {:?}, not {:?}", feed.id, m.id());
+    }
+    Ok(newer(&feed.version, &m.manifest.version).then_some(feed))
 }
 
 pub fn load_source(mod_dir: &Path) -> Option<Source> {
@@ -111,26 +160,19 @@ pub fn newer(available: &str, installed: &str) -> bool {
     true
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .user_agent(concat!("SMM/", env!("CARGO_PKG_VERSION"), " (Scrap Mechanic Mod Manager)"))
-        .build()
-}
-
-/// GETs a URL into memory, at most `max` bytes.
+/// GETs a URL into memory, at most `max` bytes (WinHTTP, see `http`).
 fn get(url: &str, max: u64) -> Result<Vec<u8>> {
     check_url(url)?;
-    let resp = agent().get(url.trim()).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => anyhow::anyhow!("The server answered {code} for {url}"),
-        e => anyhow::anyhow!("Couldn't download {url}: {e}"),
-    })?;
+    let url = url.trim();
     let mut bytes = Vec::new();
-    resp.into_reader().take(max + 1).read_to_end(&mut bytes).with_context(|| format!("Download of {url} broke off"))?;
-    if bytes.len() as u64 > max {
-        bail!("{url} is bigger than {} MB", max / (1024 * 1024));
-    }
+    crate::http::get(url, |chunk| {
+        bytes.extend_from_slice(chunk);
+        if bytes.len() as u64 > max {
+            bail!("{url} is bigger than {} MB", max / (1024 * 1024));
+        }
+        Ok(())
+    })
+    .with_context(|| format!("Couldn't download {url}"))?;
     Ok(bytes)
 }
 
@@ -212,6 +254,59 @@ mod tests {
         assert!(check_url("http://example.com/a.zip").is_err());
         assert!(check_url("file:///C:/a.zip").is_err());
         assert!(check_url("https://").is_err());
+    }
+
+    fn zip_with(path: &Path, id: &str, version: &str) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file("mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(format!(r#"{{"id":"{id}","name":"N","version":"{version}"}}"#).as_bytes()).unwrap();
+        zip.start_file("files/Data/a.lua", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"a").unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn feed(id: &str, version: &str) -> Feed {
+        Feed { id: id.into(), name: "N".into(), version: version.into(), url: "https://x/m.zip".into(), notes: String::new() }
+    }
+
+    #[test]
+    fn installs_a_download_and_remembers_its_feed() {
+        let t = crate::testdir::TestDir::new("remote-install");
+        let dirs = Dirs { root: t.path("smm") };
+        let zip = t.path("m.zip");
+        zip_with(&zip, "m", "1.0");
+        let d = Download { zip: zip.clone(), feed: Some(("https://x/smm.json".into(), feed("m", "1.0"))) };
+        let got = install(&dirs, &d, false).unwrap();
+        assert_eq!(got.id, "m");
+        assert!(!zip.exists(), "the downloaded zip is deleted");
+        let m = Mod::load(&dirs.mods().join("m")).unwrap();
+        assert_eq!(feed_of(&m).as_deref(), Some("https://x/smm.json"));
+
+        // An update replaces it and keeps the feed.
+        zip_with(&zip, "m", "1.1");
+        let d = Download { zip: zip.clone(), feed: Some(("https://x/smm.json".into(), feed("m", "1.1"))) };
+        install(&dirs, &d, true).unwrap();
+        let m = Mod::load(&dirs.mods().join("m")).unwrap();
+        assert_eq!(m.manifest.version, "1.1");
+        assert_eq!(feed_of(&m).as_deref(), Some("https://x/smm.json"));
+
+        // A plain zip URL: installed, no feed.
+        zip_with(&zip, "plain", "1");
+        install(&dirs, &Download { zip: zip.clone(), feed: None }, false).unwrap();
+        assert_eq!(feed_of(&Mod::load(&dirs.mods().join("plain")).unwrap()), None);
+    }
+
+    #[test]
+    fn refuses_a_zip_that_isnt_the_feeds_mod() {
+        let t = crate::testdir::TestDir::new("remote-mismatch");
+        let dirs = Dirs { root: t.path("smm") };
+        let zip = t.path("m.zip");
+        zip_with(&zip, "other", "1.0");
+        let d = Download { zip: zip.clone(), feed: Some(("https://x/smm.json".into(), feed("m", "1.0"))) };
+        assert!(install(&dirs, &d, false).unwrap_err().to_string().contains("contains \"other\""));
+        assert!(!dirs.mods().join("other").exists());
+        assert!(!zip.exists());
     }
 
     #[test]

@@ -31,6 +31,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, &self.skin, "REFRESH", vec2(110.0, 38.0), true).clicked() {
                     self.reload();
+                    self.check_mod_updates(ctx);
                 }
                 if secondary_button(ui, &self.skin, "OPEN FOLDER", vec2(140.0, 38.0), true).clicked() {
                     let _ = std::fs::create_dir_all(self.dirs.mods());
@@ -38,6 +39,9 @@ impl App {
                 }
                 if secondary_button(ui, &self.skin, "IMPORT FOLDER", vec2(160.0, 38.0), true).clicked() {
                     self.pick_and_import(true);
+                }
+                if secondary_button(ui, &self.skin, "ADD FROM URL", vec2(160.0, 38.0), self.mod_download.is_none()).clicked() {
+                    self.dialog = Some(Dialog::AddUrl(String::new()));
                 }
                 if gold_button(ui, &self.skin, "IMPORT ZIP", vec2(160.0, 44.0), true).clicked() {
                     self.pick_and_import(false);
@@ -59,6 +63,10 @@ impl App {
             }
         } else {
             ui.label(RichText::new("Mods you've imported. Drop a mod's zip or folder onto the window to add it.").color(MUTED).size(14.0));
+        }
+        if let Some((what, _)) = &self.mod_download {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Downloading {what}...")).color(ACCENT).size(13.5));
         }
         ui.add_space(12.0);
         let mut search = std::mem::take(&mut self.search);
@@ -171,9 +179,12 @@ impl App {
         ui.painter().with_clip_rect(clip).galley(clip.min, galley, MUTED);
 
         let used = self.used_in(m.id());
-        let foot = format!("In {used} profile{}", if used == 1 { "" } else { "s" });
-        let f = ui.painter().layout_no_wrap(foot, egui::FontId::proportional(12.0), DIM);
-        ui.painter().galley(pos2(rect.left() + 16.0, rect.bottom() - 30.0), f, DIM);
+        let (foot, color) = match self.mod_updates.get(m.id()) {
+            Some(feed) => (format!("Update: v{}", feed.version), ACCENT),
+            None => (format!("In {used} profile{}", if used == 1 { "" } else { "s" }), DIM),
+        };
+        let f = ui.painter().layout_no_wrap(foot, egui::FontId::proportional(12.0), color);
+        ui.painter().galley(pos2(rect.left() + 16.0, rect.bottom() - 30.0), f, color);
 
         let button = Rect::from_min_max(pos2(rect.right() - 150.0, rect.bottom() - 46.0), pos2(rect.right() - 12.0, rect.bottom() - 12.0));
         let mut b = ui.new_child(UiBuilder::new().max_rect(button));
@@ -227,9 +238,35 @@ impl App {
         let bottom_h = 150.0;
         let scroll_h = (c.available_height() - bottom_h).max(60.0);
         ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, true]).show(&mut c, |ui| {
+            if let Some(feed) = self.mod_updates.get(m.id()).cloned() {
+                ui.label(spaced("UPDATE AVAILABLE", 13.0, 2.0, ACCENT));
+                ui.label(
+                    RichText::new(format!("Version {} (you have {})", feed.version, if m.manifest.version.is_empty() { "?" } else { &m.manifest.version }))
+                        .color(TEXT)
+                        .size(13.5),
+                );
+                if !feed.notes.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(feed.notes.trim()).color(MUTED).size(13.0));
+                }
+                ui.add_space(8.0);
+                let w = ui.available_width();
+                let busy = self.mod_download.is_some();
+                if gold_button(ui, &self.skin, &format!("UPDATE TO {}", feed.version), vec2(w, 40.0), !busy).clicked() {
+                    if let Some(url) = crate::remote::feed_of(m) {
+                        self.download_mod(ctx, url, Some(m.id().to_owned()));
+                    }
+                }
+                ui.add_space(14.0);
+            }
             row(ui, "VERSION", if m.manifest.version.is_empty() { "-" } else { &m.manifest.version });
             row(ui, "AUTHOR", if m.manifest.author.is_empty() { "-" } else { &m.manifest.author });
             row(ui, "ID", m.id());
+            if let Some(url) = crate::remote::feed_of(m) {
+                ui.label(spaced("UPDATES FROM", 12.0, 1.5, MUTED));
+                ui.label(RichText::new(url).color(MUTED).size(12.5));
+                ui.add_space(4.0);
+            }
             if let Some(build) = &m.manifest.game_build {
                 row(ui, "MADE FOR BUILD", build);
                 if let Ok(g) = &self.game {
