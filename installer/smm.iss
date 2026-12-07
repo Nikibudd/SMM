@@ -57,10 +57,10 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "smm.exe"; Flags: ignorevers
 [Icons]
 Name: "{autoprograms}\Scrap Mechanic Mod Manager"; Filename: "{app}\smm.exe"; Comment: "Enable and disable Scrap Mechanic mods"
 
-[Run]
-Filename: "{app}\smm.exe"; Description: "Start SMM now"; Flags: nowait postinstall skipifsilent
-; In-app updates (#9) run this installer silently after SMM closes: start it again.
-Filename: "{app}\smm.exe"; Flags: nowait; Check: WizardSilent
+; No [Run]: setup must never start SMM, not after a normal install and not
+; after an in-app update. The game bugsplats on start, for every profile,
+; when SMM was started by setup (#23; cause unknown, breaking away from the
+; job object didn't help). The user opens SMM from the Start menu.
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM smm.exe"; Flags: runhidden; RunOnceId: "CloseSmm"
