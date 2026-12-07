@@ -128,3 +128,41 @@ Every push builds an installer and a portable exe as a workflow artifact.
 Merging a PR into `main` publishes a release if its description has a
 `Release: patch | minor | major | X.Y.Z` line (see
 `.github/pull_request_template.md`).
+
+## Updates
+
+SMM checks the latest release's `latest.json` (made by
+`.github/workflows/build.yml`) on start and every 6 hours. When there's a
+newer version, **UPDATE TO x.y.z** appears in the sidebar: it downloads the
+installer (or, for the portable exe, the new exe), checks its SHA-256, runs
+it silently and closes; the installer starts SMM again. The first start
+after an update shows what changed. Keep `latest.json`'s shape stable:
+released copies read it (bump `schema` on breaking changes).
+
+## Mods from a URL
+
+**ADD FROM URL** in the Library (or `smm add-url <url>`) installs a mod
+from a link:
+
+- A link to a mod's **zip** installs it once.
+- A link to a mod **feed** installs it and keeps it updatable: SMM checks
+  the feed on start and on REFRESH, marks the mod "Update: vX" and offers
+  **UPDATE TO X** in its details (or `smm update [<mod>]`).
+
+A feed is a small JSON file at a fixed address that the mod's author
+updates with every release:
+
+```json
+{
+  "id": "realistic-engines",
+  "name": "Realistic Engines",
+  "version": "0.4.2",
+  "url": "https://example.pages.dev/realistic-engines-0.4.2-smm.zip",
+  "notes": "What changed"
+}
+```
+
+`id` must be the mod's id (`mod.json`), `url` points at that version's
+zip. Only `https://` links are accepted. SMM remembers the feed in
+`mods\<id>\source.json`. If a download brings native code (DLLs, exes)
+the installed version didn't have, SMM asks before installing it.

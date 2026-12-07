@@ -15,6 +15,8 @@ use crate::dirs::Dirs;
 use crate::game::{self, Game};
 use crate::mods::{self, Mod};
 use crate::profile::{self, Profile};
+use crate::remote;
+use crate::update::{self, Applied};
 use crate::{icon, instance};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke,
@@ -75,10 +77,19 @@ enum Dialog {
     DeleteProfile(String),
     RebuildProfile(String),
     DeleteMod(String),
-    /// An import whose mod id is already installed.
-    Replace { path: PathBuf, id: String, name: String },
+    /// An import whose mod id is already installed (`download`: it came
+    /// from a link, so install it with its feed and delete the zip after).
+    Replace { path: PathBuf, id: String, name: String, download: Option<remote::Download> },
+    /// Paste a mod's link: a feed or a zip (#7).
+    AddUrl(String),
+    /// A downloaded mod brings native code the installed version didn't have.
+    NativeCode { download: remote::Download, name: String, files: Vec<String>, replace: bool },
     /// Pick the profiles a mod is in.
     AddToProfiles(String),
+    /// A newer SMM is available: update now (#9).
+    Update,
+    /// First start after an update: the version we came from.
+    Updated(String),
 }
 
 enum Task {
@@ -116,7 +127,32 @@ pub struct App {
     game_running: bool,
     last_poll: Instant,
     icons: HashMap<String, Option<TextureHandle>>,
+    /// UPDATE NOW was pressed: install as soon as the download is ready.
+    applying_update: bool,
+    /// The mod being downloaded (ADD FROM URL, or a mod's UPDATE).
+    mod_download: Option<ModDownload>,
+    /// Downloads waiting their turn: (link, id of the mod it updates).
+    mod_queue: Vec<(String, Option<String>)>,
+    /// Newer versions named by installed mods' feeds, by mod id.
+    mod_updates: HashMap<String, remote::Feed>,
+    /// A feed check under way: per mod, its result.
+    mod_updates_rx: Option<Receiver<Vec<(String, Result<Option<remote::Feed>, String>)>>>,
+    last_mod_check: Instant,
+    /// Wakes the window from worker threads.
+    repaint: egui::Context,
 }
+
+/// A mod download under way.
+struct ModDownload {
+    /// What's shown while it runs (the mod's name or the link).
+    what: String,
+    /// The installed mod it updates, if it's an update.
+    update_of: Option<String>,
+    rx: Receiver<Result<remote::Download, String>>,
+}
+
+/// How often the feeds of mods installed from a link are checked.
+const MOD_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 impl App {
     fn new(ctx: &egui::Context) -> App {
@@ -163,8 +199,21 @@ impl App {
             game_running: false,
             last_poll: Instant::now() - Duration::from_secs(10),
             icons: HashMap::new(),
+            applying_update: false,
+            mod_download: None,
+            mod_queue: Vec::new(),
+            mod_updates: HashMap::new(),
+            mod_updates_rx: None,
+            last_mod_check: Instant::now(),
+            repaint: ctx.clone(),
         };
         app.reload();
+        app.check_mod_updates();
+        let repaint = ctx.clone();
+        update::init(move || repaint.request_repaint());
+        if let Some(previous) = update::note_version(&app.dirs.root) {
+            app.dialog = Some(Dialog::Updated(previous));
+        }
         let open = std::fs::read_to_string(app.dirs.root.join("settings.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
@@ -351,6 +400,41 @@ impl App {
             self.reload();
             self.last_poll = Instant::now() - Duration::from_secs(10);
         }
+        if let Some(dl) = &self.mod_download {
+            if let Ok(r) = dl.rx.try_recv() {
+                let update_of = dl.update_of.clone();
+                self.mod_download = None;
+                match r {
+                    Ok(d) => self.import_download(d, update_of),
+                    Err(e) => self.toast(e, true),
+                }
+            }
+        }
+        // Next queued download, once nothing is asking the user anything.
+        if self.mod_download.is_none() && self.dialog.is_none() && !self.mod_queue.is_empty() {
+            let (url, update_of) = self.mod_queue.remove(0);
+            self.start_mod_download(url, update_of);
+        }
+        if let Some(rx) = &self.mod_updates_rx {
+            if let Ok(results) = rx.try_recv() {
+                self.mod_updates_rx = None;
+                for (id, r) in results {
+                    match r {
+                        // Still newer than what's installed now (it may have
+                        // been updated while the check ran).
+                        Ok(Some(feed))
+                            if self.mod_by_id(&id).is_some_and(|m| remote::newer(&feed.version, &m.manifest.version)) =>
+                        {
+                            self.mod_updates.insert(id, feed);
+                        }
+                        Ok(_) => {
+                            self.mod_updates.remove(&id);
+                        }
+                        Err(_) => {} // offline: keep what we knew
+                    }
+                }
+            }
+        }
         if self.last_poll.elapsed() > Duration::from_secs(2) {
             self.steam_running = game::process_running("steam.exe");
             self.game_running = game::process_running("ScrapMechanic.exe");
@@ -362,7 +446,7 @@ impl App {
     fn import(&mut self, path: PathBuf) {
         match crate::library::peek(&path) {
             Ok(m) if self.mod_by_id(m.id()).is_some() => {
-                self.dialog = Some(Dialog::Replace { path, id: m.manifest.id.clone(), name: m.manifest.name.clone() });
+                self.dialog = Some(Dialog::Replace { path, id: m.manifest.id.clone(), name: m.manifest.name.clone(), download: None });
             }
             Ok(_) => self.finish_import(&path, false),
             Err(e) => self.toast(format!("Couldn't import {}: {e:#}", file_name(&path)), true),
@@ -380,6 +464,115 @@ impl App {
         }
     }
 
+    /// Downloads a mod from a link in the background (`update_of`: the id
+    /// of the installed mod this updates); `poll` imports it when it's done.
+    /// Queued behind a running download, if any.
+    fn download_mod(&mut self, url: String, update_of: Option<String>) {
+        if self.is_updating(update_of.as_deref()) || self.mod_queue.iter().any(|(u, _)| *u == url) {
+            return;
+        }
+        if self.mod_download.is_some() {
+            self.mod_queue.push((url, update_of));
+        } else {
+            self.start_mod_download(url, update_of);
+        }
+    }
+
+    fn start_mod_download(&mut self, url: String, update_of: Option<String>) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.repaint.clone();
+        let what = update_of.as_deref().and_then(|id| self.mod_by_id(id)).map_or_else(|| url.clone(), |m| m.manifest.name.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(remote::download(&url).map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.mod_download = Some(ModDownload { what, update_of, rx });
+    }
+
+    /// Downloads and installs the newer version of an installed mod.
+    fn update_mod(&mut self, id: &str) {
+        if let Some(url) = self.mod_by_id(id).and_then(remote::feed_of) {
+            self.download_mod(url, Some(id.to_owned()));
+        }
+    }
+
+    /// Whether an update of that mod is downloading or queued.
+    fn is_updating(&self, id: Option<&str>) -> bool {
+        let Some(id) = id else { return false };
+        self.mod_download.as_ref().is_some_and(|d| d.update_of.as_deref() == Some(id))
+            || self.mod_queue.iter().any(|(_, u)| u.as_deref() == Some(id))
+    }
+
+    /// Checks the feeds of the mods installed from one, in the background.
+    /// On start, REFRESH and every minute (MOD_CHECK_EVERY).
+    fn check_mod_updates(&mut self) {
+        self.last_mod_check = Instant::now();
+        let installed: Vec<String> = self.mods.iter().map(|m| m.manifest.id.clone()).collect();
+        self.mod_updates.retain(|id, _| installed.contains(id));
+        if self.mod_updates_rx.is_some() {
+            return; // the last check is still running
+        }
+        let mods: Vec<Mod> = self.mods.iter().filter(|m| remote::feed_of(m).is_some()).cloned().collect();
+        if mods.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.repaint.clone();
+        std::thread::spawn(move || {
+            let results: Vec<(String, Result<Option<remote::Feed>, String>)> = mods.iter().map(|m| (m.manifest.id.clone(), remote::check(m).map_err(|e| format!("{e:#}")))).collect();
+            let _ = tx.send(results);
+            ctx.request_repaint();
+        });
+        self.mod_updates_rx = Some(rx);
+    }
+
+    /// A finished download: checks it, asks where needed, installs it.
+    fn import_download(&mut self, d: remote::Download, update_of: Option<String>) {
+        let m = match remote::peek(&d) {
+            Ok(m) => m,
+            Err(e) => {
+                d.discard();
+                self.toast(format!("Couldn't install it: {e:#}"), true);
+                return;
+            }
+        };
+        if let Some(id) = &update_of {
+            if id != m.id() {
+                d.discard();
+                self.toast(format!("The update for {id} contains a different mod ({})", m.id()), true);
+                return;
+            }
+        }
+        let old = self.mod_by_id(m.id()).cloned();
+        let new_native: Vec<String> = m
+            .native
+            .iter()
+            .filter(|f| old.as_ref().is_none_or(|o| !o.native.contains(f)))
+            .map(|f| f.display().to_string())
+            .collect();
+        let replace = old.is_some();
+        if !new_native.is_empty() {
+            self.dialog = Some(Dialog::NativeCode { download: d, name: m.manifest.name.clone(), files: new_native, replace });
+        } else if replace && update_of.is_none() {
+            self.dialog = Some(Dialog::Replace { path: d.zip.clone(), id: m.manifest.id.clone(), name: m.manifest.name.clone(), download: Some(d) });
+        } else {
+            self.finish_download(&d, replace);
+        }
+    }
+
+    fn finish_download(&mut self, d: &remote::Download, replace: bool) {
+        match remote::install(&self.dirs, d, replace) {
+            Ok(got) => {
+                self.mod_updates.remove(&got.id);
+                self.reload();
+                let from = if d.feed.is_some() { ": SMM will offer its updates" } else { "" };
+                self.toast(format!("{} {}{from}", if got.replaced { "Updated" } else { "Installed" }, got.name), false);
+                self.selected_mod = Some(got.id);
+            }
+            Err(e) => self.toast(format!("Couldn't install it: {e:#}"), true),
+        }
+    }
+
     fn pick_and_import(&mut self, folder: bool) {
         let dialog = rfd::FileDialog::new().set_title(if folder { "Import a mod folder" } else { "Import a mod zip" });
         let picked = if folder { dialog.pick_folder() } else { dialog.add_filter("Mod (.zip)", &["zip"]).pick_file() };
@@ -394,6 +587,10 @@ impl eframe::App for App {
         self.poll();
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_secs(2));
+        self.install_update_when_ready(&ctx);
+        if self.last_mod_check.elapsed() >= MOD_CHECK_EVERY {
+            self.check_mod_updates();
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         for path in dropped {
@@ -462,9 +659,10 @@ impl App {
         }
 
         let bottom = ui.max_rect();
-        let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 150.0), bottom.max);
+        let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 200.0), bottom.max);
         let mut s = ui.new_child(UiBuilder::new().max_rect(status).layout(egui::Layout::bottom_up(Align::Min)));
         s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        self.update_line(&mut s);
         if !self.skin.game_fonts {
             s.label(RichText::new("Game fonts not found: plain look").color(DIM).size(11.0));
         }
@@ -479,6 +677,69 @@ impl App {
             Ok(g) => status_line(&mut s, &format!("Game build {}", g.build_id), true, false),
             Err(_) => status_line(&mut s, "Game not found", false, false),
         };
+    }
+
+    /// Sidebar, above the version: the update state (bottom-up layout, so
+    /// the first item is the lowest).
+    fn update_line(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        match update::status().state {
+            update::State::Available(m) => {
+                let w = ui.available_width();
+                if gold_button(ui, &self.skin, &format!("UPDATE TO {}", m.version), vec2(w, 36.0), true).clicked() {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            update::State::Downloading { done, total, .. } => {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                ui.label(RichText::new(format!("Downloading update {pct}%")).color(ACCENT).size(12.0));
+            }
+            update::State::Ready { .. } => {
+                ui.label(RichText::new("Installing update...").color(ACCENT).size(12.0));
+            }
+            update::State::Failed { manifest: Some(_), .. } => {
+                if profiles::link(ui, "UPDATE FAILED: RETRY").clicked() {
+                    self.dialog = Some(Dialog::Update);
+                }
+            }
+            update::State::Checking => {
+                ui.label(RichText::new("Checking for updates...").color(DIM).size(11.0));
+            }
+            state => {
+                if profiles::link(ui, "CHECK FOR UPDATES").on_hover_text(match state {
+                    update::State::UpToDate => "Up to date",
+                    update::State::Failed { .. } => "The last check failed",
+                    _ => "",
+                })
+                .clicked()
+                {
+                    update::check_now();
+                }
+            }
+        }
+    }
+
+    /// After UPDATE NOW: once the download is verified, hand over to it and
+    /// close (not while a launch is being prepared).
+    fn install_update_when_ready(&mut self, ctx: &egui::Context) {
+        if !self.applying_update || self.busy() {
+            return;
+        }
+        match update::status().state {
+            update::State::Ready { .. } => {
+                self.applying_update = false;
+                match update::apply() {
+                    Ok(Applied::Installer) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(Applied::Replaced) => {
+                        let _ = std::process::Command::new(update::exe_path()).spawn();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.toast(format!("Couldn't install the update: {e:#}"), true),
+                }
+            }
+            update::State::Failed { .. } => self.applying_update = false,
+            _ => {}
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -602,13 +863,13 @@ impl App {
                             keep = false;
                         }
                     }
-                    Dialog::Replace { path, id, name } => {
+                    Dialog::Replace { path, id, name, download } => {
                         ui.label(spaced("REPLACE MOD?", 20.0, 2.0, TEXT));
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new(format!(
-                                "\"{name}\" ({id}) is already installed. Replace it with the one from {}?",
-                                file_name(path)
+                                "\"{name}\" ({id}) is already installed. Replace it with {}?",
+                                if download.is_some() { "the downloaded one".to_string() } else { format!("the one from {}", file_name(path)) }
                             ))
                             .color(MUTED)
                             .size(14.0),
@@ -616,10 +877,159 @@ impl App {
                         ui.add_space(18.0);
                         let (ok, cancel) = dialog_buttons(ui, &self.skin, "REPLACE", false);
                         if ok || enter {
-                            let path = path.clone();
-                            self.finish_import(&path, true);
+                            match download {
+                                Some(d) => self.finish_download(&d.clone(), true),
+                                None => self.finish_import(&path.clone(), true),
+                            }
                             keep = false;
                         } else if cancel || esc {
+                            if let Some(d) = download {
+                                d.discard();
+                            }
+                            keep = false;
+                        }
+                    }
+                    Dialog::AddUrl(url) => {
+                        let mut url = url.clone();
+                        ui.label(spaced("ADD FROM URL", 20.0, 2.0, TEXT));
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Paste a mod's link. A mod feed (often smm.json) installs the mod and SMM offers its updates; a link to a .zip installs it once.",
+                            )
+                            .color(MUTED)
+                            .size(13.5),
+                        );
+                        ui.add_space(12.0);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut url)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("https://...")
+                                .margin(vec2(10.0, 8.0)),
+                        );
+                        edit.request_focus();
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "ADD", false);
+                        if cancel || esc {
+                            keep = false;
+                        } else if ok || enter {
+                            let link = url.trim().to_owned();
+                            match remote::check_url(&link) {
+                                Ok(()) => {
+                                    self.download_mod(link, None);
+                                    keep = false;
+                                }
+                                Err(e) => self.toast(format!("{e:#}"), true),
+                            }
+                        }
+                        if keep {
+                            next = Some(Dialog::AddUrl(url));
+                        }
+                    }
+                    Dialog::NativeCode { download, name, files, replace } => {
+                        ui.label(spaced("NATIVE CODE", 20.0, 2.0, ACCENT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "\"{name}\" {} programs or DLLs. Unlike Lua mods they aren't sandboxed: they run with your rights on this PC. Only install it if you trust where it comes from.",
+                                if *replace { "now brings new" } else { "contains" }
+                            ))
+                            .color(TEXT)
+                            .size(14.0),
+                        );
+                        ui.add_space(8.0);
+                        for f in files.iter().take(12) {
+                            ui.label(RichText::new(f).color(MUTED).size(12.5));
+                        }
+                        if files.len() > 12 {
+                            ui.label(RichText::new(format!("and {} more", files.len() - 12)).color(MUTED).size(12.5));
+                        }
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, "INSTALL", true);
+                        if ok {
+                            self.finish_download(&download.clone(), *replace);
+                            keep = false;
+                        } else if cancel || esc {
+                            download.discard();
+                            keep = false;
+                        }
+                    }
+                    Dialog::Update => {
+                        ui.label(spaced("UPDATE SMM", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let state = update::status().state;
+                        match &state {
+                            update::State::Available(m) | update::State::Failed { manifest: Some(m), .. } => {
+                                ui.label(
+                                    RichText::new(format!("SMM {} is available. You have {}.", m.version, update::CURRENT))
+                                        .color(TEXT)
+                                        .size(14.0),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("SMM closes, updates and opens again. Your profiles, mods and saves stay as they are.")
+                                        .color(MUTED)
+                                        .size(13.5),
+                                );
+                                if let update::State::Failed { error, .. } = &state {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(format!("Last try failed: {error}")).color(DANGER).size(13.0));
+                                }
+                                ui.add_space(10.0);
+                                if profiles::link(ui, "WHAT'S NEW").clicked() {
+                                    let url = if m.notes_url.is_empty() { update::notes_url(&m.version) } else { m.notes_url.clone() };
+                                    open_url(&url);
+                                }
+                                if self.busy() {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("Wait until the game has started.").color(MUTED).size(13.0));
+                                }
+                                ui.add_space(18.0);
+                                let (ok, cancel) = dialog_buttons(ui, &self.skin, "UPDATE NOW", false);
+                                if (ok || enter) && !self.busy() {
+                                    update::start_download();
+                                    self.applying_update = true;
+                                } else if cancel || esc {
+                                    keep = false;
+                                }
+                            }
+                            update::State::Downloading { manifest, done, total } => {
+                                ui.label(RichText::new(format!("Downloading SMM {}...", manifest.version)).color(TEXT).size(14.0));
+                                ui.add_space(10.0);
+                                let share = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                                ui.add(egui::ProgressBar::new(share).show_percentage());
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("SMM restarts by itself when it's done.").color(MUTED).size(13.0));
+                            }
+                            update::State::Ready { .. } => {
+                                ui.label(RichText::new("Installing...").color(TEXT).size(14.0));
+                            }
+                            _ => {
+                                ui.label(RichText::new("No update is waiting right now.").color(MUTED).size(14.0));
+                                ui.add_space(18.0);
+                                let (ok, cancel) = dialog_buttons(ui, &self.skin, "OK", false);
+                                if ok || cancel || enter || esc {
+                                    keep = false;
+                                }
+                            }
+                        }
+                        if keep {
+                            next = Some(Dialog::Update);
+                        }
+                    }
+                    Dialog::Updated(previous) => {
+                        ui.label(spaced("SMM UPDATED", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("SMM is now version {} (was {previous}).", update::CURRENT)).color(TEXT).size(14.0),
+                        );
+                        ui.add_space(10.0);
+                        if profiles::link(ui, "WHAT'S NEW").clicked() {
+                            open_url(&update::notes_url(update::CURRENT));
+                        }
+                        ui.add_space(18.0);
+                        let w = ui.available_width();
+                        if gold_button(ui, &self.skin, "OK", vec2(w.min(140.0), 44.0), true).clicked() || enter || esc {
                             keep = false;
                         }
                     }
@@ -735,6 +1145,13 @@ fn status_line(ui: &mut Ui, text: &str, good: bool, neutral_when_bad: bool) {
 }
 
 /// Confirm / Cancel row for dialogs; returns (confirm, cancel).
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+}
+
 fn dialog_buttons(ui: &mut Ui, skin: &Skin, ok: &str, danger: bool) -> (bool, bool) {
     let mut res = (false, false);
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

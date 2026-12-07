@@ -166,6 +166,27 @@ impl App {
                 }
                 meta.push_str(&format!("   ·   {}", p.last_played.map_or("never played".into(), |t| format!("played {}", ago(t)))));
                 ui.label(RichText::new(meta).color(MUTED).size(14.0));
+                // Mods in this profile with a newer version in their feed.
+                let outdated: Vec<String> = p.mods.iter().filter(|id| self.mod_updates.contains_key(*id)).cloned().collect();
+                if !outdated.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let n = outdated.len();
+                        ui.label(
+                            RichText::new(format!("{n} mod{} can be updated", if n == 1 { "" } else { "s" }))
+                                .color(ACCENT)
+                                .size(14.0),
+                        );
+                        ui.add_space(10.0);
+                        let all_busy = outdated.iter().all(|id| self.is_updating(Some(id.as_str())));
+                        let label = if all_busy { "UPDATING..." } else if n == 1 { "UPDATE" } else { "UPDATE ALL" };
+                        if gold_button(ui, &self.skin, label, vec2(150.0, 32.0), !all_busy).clicked() {
+                            for id in &outdated {
+                                self.update_mod(id);
+                            }
+                        }
+                    });
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let launching = self.task.as_ref().is_some_and(|(n, _)| n == name);
@@ -294,12 +315,15 @@ impl App {
                     if !on {
                         bits.push("off".into());
                     }
+                    if let Some(feed) = self.mod_updates.get(id) {
+                        bits.push(format!("v{} available", feed.version));
+                    }
                     let s = ui.painter().layout_no_wrap(bits.join("  ·  "), egui::FontId::proportional(13.0), MUTED);
                     ui.painter().galley(pos2(x, rect.center().y + 3.0), s, MUTED);
                 }
 
-                // Right side: conflict marker, switch, remove.
-                let right = Rect::from_min_max(pos2(rect.right() - 170.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+                // Right side: conflict marker, update, switch, remove.
+                let right = Rect::from_min_max(pos2(rect.right() - 290.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
                 let mut r = ui.new_child(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
                 if icon_button(&mut r, Glyph::Close, "Remove from this profile").clicked() {
                     action = Some((id.clone(), Action::Remove));
@@ -307,6 +331,17 @@ impl App {
                 r.add_space(8.0);
                 if m.is_some() && switch(&mut r, on).on_hover_text(if on { "Switch off" } else { "Switch on" }).clicked() {
                     action = Some((id.clone(), Action::Toggle(!on)));
+                }
+                if let Some(feed) = self.mod_updates.get(id).cloned() {
+                    r.add_space(12.0);
+                    let updating = self.is_updating(Some(id.as_str()));
+                    let label = if updating { "UPDATING..." } else { "UPDATE" };
+                    if gold_button(&mut r, &self.skin, label, vec2(110.0, 32.0), !updating)
+                        .on_hover_text(format!("Version {} is available", feed.version))
+                        .clicked()
+                    {
+                        action = Some((id.clone(), Action::Update));
+                    }
                 }
                 if on && conflicted.contains(id) {
                     r.add_space(10.0);
@@ -352,6 +387,7 @@ impl App {
                 p.remove(&id);
             }),
             Some((id, Action::Toggle(on))) => self.edit_profile(&name, |p| p.set_enabled(&id, on)),
+            Some((id, Action::Update)) => self.update_mod(&id),
             None => {}
         }
         if !p.mods.is_empty() {
@@ -423,6 +459,7 @@ impl App {
 enum Action {
     Remove,
     Toggle(bool),
+    Update,
 }
 
 /// A plain text link.
