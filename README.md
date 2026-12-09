@@ -39,6 +39,18 @@ Early development. Proof of concept findings:
 - Lua `print` doesn't reach the game log; `sm.log.info` does (from scripts
   the game actually loads from disk).
 
+## Game updates
+
+After a game update SMM rebuilds every profile's game copy. A mod that
+replaces whole game files (a `.lua`, a layout) still ships them as they were
+when it was made, so it would silently undo the update's changes there. SMM
+remembers what each game file a mod replaces looked like (`mods\<id>\base.json`,
+recorded on the build the mod was made for, `game_build` in `mod.json`, or on
+any build if it names none) and, after an update, shows which of them
+changed: in the mod's details, as a red "!" on its row in a profile, and in
+`smm mods` / `smm build`. It goes away when the mod is updated (importing a
+new version records its files again).
+
 ## DLL mods
 
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or
@@ -166,5 +178,11 @@ updates with every release:
 
 `id` must be the mod's id (`mod.json`), `url` points at that version's
 zip. Only `https://` links are accepted. SMM remembers the feed in
-`mods\<id>\source.json`. If a download brings native code (DLLs, exes)
-the installed version didn't have, SMM asks before installing it.
+`mods\<id>\source.json`, and keeps it when you import a zip or folder over
+the mod (a test build, say), so its updates are still found. If a download
+brings native code (DLLs, exes) the installed version didn't have, SMM asks
+before installing it.
+
+Versions compare like semver: `0.10.0` is newer than `0.9.3`, and a
+release is newer than its pre-releases (`0.2.0` > `0.2.0-beta.2` >
+`0.2.0-beta.1`), so a mod's betas update to its final release.

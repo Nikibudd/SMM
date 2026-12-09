@@ -293,6 +293,10 @@ impl App {
                     }
                 }
             }
+            if let Some(files) = self.update_changes.get(m.id()) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(update_changes_text(files)).color(ACCENT).size(13.0));
+            }
             if !m.manifest.description.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&m.manifest.description).color(TEXT).size(14.0));
@@ -352,4 +356,15 @@ fn row(ui: &mut Ui, label: &str, value: &str) {
         });
     });
     ui.add_space(4.0);
+}
+
+/// What a game update changed under a mod (see `baseline`).
+pub(super) fn update_changes_text(files: &[std::path::PathBuf]) -> String {
+    let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    format!(
+        "A game update changed {} this mod replaces. The mod still uses its older {}, which undoes the update there until the mod is updated:\n{}",
+        if files.len() == 1 { "a file" } else { "files" },
+        if files.len() == 1 { "copy" } else { "copies" },
+        list.join("\n")
+    )
 }
