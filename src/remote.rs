@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 const MAX_FEED: u64 = 256 * 1024;
 /// Largest mod zip accepted.
 const MAX_ZIP: u64 = 1024 * 1024 * 1024;
-const SOURCE_FILE: &str = "source.json";
+pub(crate) const SOURCE_FILE: &str = "source.json";
 
 /// A mod's update feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,27 +137,54 @@ pub fn check_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether version `available` is newer than `installed`: dotted parts are
-/// compared as numbers where both are numbers ("0.10.0" > "0.9.3"), else as
-/// text; a leading "v" is ignored. Unequal but not comparable counts as newer.
+/// Whether version `available` is newer than `installed`, like semver but
+/// lenient (#49): a leading "v" and build metadata ("+...") are ignored; the
+/// dotted core is compared part by part, as numbers where both are numbers
+/// ("0.10.0" > "0.9.3"), else as text, missing parts counting as 0 ("1.0" =
+/// "1.0.0"). On an equal core a release is newer than its pre-release
+/// ("0.2.0" > "0.2.0-beta"), and pre-releases compare part by part: numbers
+/// as numbers and below words, more parts newer when the rest is equal
+/// ("beta.2" > "beta.1" > "beta" > "alpha").
 pub fn newer(available: &str, installed: &str) -> bool {
-    let norm = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_owned();
-    let (a, b) = (norm(available), norm(installed));
-    if a == b {
-        return false;
-    }
-    let (pa, pb): (Vec<&str>, Vec<&str>) = (a.split(['.', '-', '+']).collect(), b.split(['.', '-', '+']).collect());
-    for i in 0..pa.len().max(pb.len()) {
-        let (x, y) = (pa.get(i).copied().unwrap_or("0"), pb.get(i).copied().unwrap_or("0"));
-        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            _ => x.cmp(y),
+    use std::cmp::Ordering;
+    fn split(v: &str) -> (Vec<&str>, Option<Vec<&str>>) {
+        let v = v.trim().trim_start_matches(['v', 'V']);
+        let v = v.split('+').next().unwrap_or("");
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.split('.').collect())),
+            None => (v, None),
         };
-        if ord != std::cmp::Ordering::Equal {
-            return ord == std::cmp::Ordering::Greater;
+        (core.split('.').collect(), pre)
+    }
+    fn part(x: &str, y: &str) -> Ordering {
+        match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            _ => x.cmp(y),
         }
     }
-    true
+    let ((ca, pa), (cb, pb)) = (split(available), split(installed));
+    for i in 0..ca.len().max(cb.len()) {
+        let ord = part(ca.get(i).copied().unwrap_or("0"), cb.get(i).copied().unwrap_or("0"));
+        if ord != Ordering::Equal {
+            return ord == Ordering::Greater;
+        }
+    }
+    match (pa, pb) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) => {
+            for (x, y) in pa.iter().zip(&pb) {
+                let ord = part(x, y);
+                if ord != Ordering::Equal {
+                    return ord == Ordering::Greater;
+                }
+            }
+            pa.len() > pb.len()
+        }
+    }
 }
 
 /// GETs a URL into memory, at most `max` bytes (WinHTTP, see `http`).
@@ -227,6 +254,20 @@ mod tests {
         assert!(!newer("v0.4.1", "0.4.1"));
         assert!(!newer("0.4.0", "0.4.1"));
         assert!(!newer("1.0", "1.0.1"));
+        // Pre-releases and build metadata (#49).
+        assert!(!newer("1.0", "1.0.0"));
+        assert!(!newer("1.0.0", "1.0"));
+        assert!(newer("0.2.0", "0.2.0-beta"));
+        assert!(!newer("0.2.0-beta", "0.2.0"));
+        assert!(newer("0.2.1-beta", "0.2.0"));
+        assert!(newer("0.2.0-beta.2", "0.2.0-beta.1"));
+        assert!(newer("0.2.0-beta.10", "0.2.0-beta.9"));
+        assert!(newer("0.2.0-beta.1", "0.2.0-beta"));
+        assert!(newer("0.2.0-beta", "0.2.0-alpha"));
+        assert!(newer("0.2.0-beta", "0.2.0-1"));
+        assert!(!newer("0.2.0-beta", "0.2.0-beta"));
+        assert!(!newer("0.2.0+abc", "0.2.0+def"));
+        assert!(newer("v0.3.0", "0.3.0-rc.1"));
     }
 
     #[test]
