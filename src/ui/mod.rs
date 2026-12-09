@@ -109,6 +109,9 @@ pub struct App {
     game: Result<Game, String>,
     mods: Vec<Mod>,
     mods_error: Option<String>,
+    /// Per mod id: game files it replaces that a game update changed
+    /// (`baseline`), checked on reload.
+    update_changes: HashMap<String, Vec<PathBuf>>,
     profiles: Vec<Profile>,
     page: Page,
     tab: Tab,
@@ -184,6 +187,7 @@ impl App {
             game,
             mods: Vec::new(),
             mods_error: None,
+            update_changes: HashMap::new(),
             profiles: Vec::new(),
             page: Page::Profiles,
             tab: Tab::Content,
@@ -232,6 +236,17 @@ impl App {
                 self.mods_error = None;
             }
             Err(e) => self.mods_error = Some(format!("{e:#}")),
+        }
+        self.update_changes.clear();
+        if let Ok(game) = &self.game {
+            for m in &self.mods {
+                match crate::baseline::changed_files(game, m) {
+                    Ok(files) if !files.is_empty() => {
+                        self.update_changes.insert(m.id().to_owned(), files);
+                    }
+                    _ => {}
+                }
+            }
         }
         self.icons.clear();
         if profile::list(&self.dirs.profiles()).unwrap_or_default().is_empty() {

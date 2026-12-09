@@ -79,9 +79,13 @@ pub fn run(args: &[String]) -> Result<()> {
             if mods.is_empty() {
                 println!("No mods in {}", dirs.mods().display());
             }
+            let game = game::find().ok();
             for m in mods {
                 let files = m.files()?.len();
                 println!("{:<24} {} {} ({files} files)", m.id(), m.manifest.name, m.manifest.version);
+                if let Some(game) = &game {
+                    print_update_changes(game, &m);
+                }
             }
             Ok(())
         }
@@ -150,6 +154,9 @@ pub fn run(args: &[String]) -> Result<()> {
             for (rel, ids) in &report.conflicts {
                 println!("Conflict: {} is changed by {} ({} wins)", rel.display(), ids.join(", "), ids.last().unwrap());
             }
+            for m in mods.iter().filter(|m| p.is_enabled(m.id())) {
+                print_update_changes(&game, m);
+            }
             if cmd == "launch" {
                 let slots = crate::images::slot_specs(mods.iter().filter(|m| p.is_enabled(m.id())));
                 crate::launch::start(&dirs, &game, name, &slots)?;
@@ -175,6 +182,18 @@ fn status(dirs: &Dirs) -> Result<()> {
     println!("Steam:    {}", if game::process_running("steam.exe") { "running" } else { "not running" });
     println!("Game running: {}", if game::process_running("ScrapMechanic.exe") { "yes" } else { "no" });
     Ok(())
+}
+
+/// Game files `m` replaces that a game update changed (see `baseline`).
+fn print_update_changes(game: &game::Game, m: &mods::Mod) {
+    match crate::baseline::changed_files(game, m) {
+        Ok(files) => {
+            for rel in files {
+                println!("Game update: {} changed {}; the mod still replaces it with its older copy", m.id(), rel.display());
+            }
+        }
+        Err(e) => println!("{}: couldn't check its files against the game: {e:#}", m.id()),
+    }
 }
 
 /// "a, b (off), c" or "no mods".

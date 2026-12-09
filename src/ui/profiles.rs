@@ -343,6 +343,14 @@ impl App {
                         action = Some((id.clone(), Action::Update));
                     }
                 }
+                if let Some(files) = self.update_changes.get(id).filter(|_| on) {
+                    r.add_space(10.0);
+                    let (w, wr) = r.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    r.painter().circle_filled(w.center(), 11.0, DANGER);
+                    let g = r.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), TEXT);
+                    r.painter().galley(w.center() - g.size() / 2.0, g, TEXT);
+                    wr.on_hover_text(super::library::update_changes_text(files));
+                }
                 if on && conflicted.contains(id) {
                     r.add_space(10.0);
                     let (w, wr) = r.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());

@@ -9,6 +9,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod baseline;
 mod cli;
 mod dirs;
 mod dll;

@@ -39,6 +39,18 @@ Early development. Proof of concept findings:
 - Lua `print` doesn't reach the game log; `sm.log.info` does (from scripts
   the game actually loads from disk).
 
+## Game updates
+
+After a game update SMM rebuilds every profile's game copy. A mod that
+replaces whole game files (a `.lua`, a layout) still ships them as they were
+when it was made, so it would silently undo the update's changes there. SMM
+remembers what each game file a mod replaces looked like (`mods\<id>\base.json`,
+recorded on the build the mod was made for, `game_build` in `mod.json`, or on
+any build if it names none) and, after an update, shows which of them
+changed: in the mod's details, as a red "!" on its row in a profile, and in
+`smm mods` / `smm build`. It goes away when the mod is updated (importing a
+new version records its files again).
+
 ## DLL mods
 
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or
