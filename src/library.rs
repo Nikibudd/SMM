@@ -45,10 +45,17 @@ pub fn import(dirs: &Dirs, source: &Path, replace: bool) -> Result<Imported> {
         if replaced && !replace {
             bail!("A mod with the id \"{}\" is already installed", m.id());
         }
+        // The feed the replaced mod was installed from stays with it (#48):
+        // importing a test build over it mustn't stop its update checks.
+        let source = crate::remote::SOURCE_FILE;
+        let feed = if replaced { std::fs::read(target.join(source)).ok() } else { None };
         if replaced {
             std::fs::remove_dir_all(&target).with_context(|| format!("Couldn't remove {}", target.display()))?;
         }
         std::fs::rename(&root, &target).with_context(|| format!("Couldn't move the mod to {}", target.display()))?;
+        if let Some(feed) = feed.filter(|_| !target.join(source).exists()) {
+            std::fs::write(target.join(source), feed).with_context(|| format!("Couldn't keep the update feed of {}", m.id()))?;
+        }
         Ok(Imported { id: m.manifest.id, name: m.manifest.name, replaced })
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -200,6 +207,13 @@ mod tests {
         assert!(import(&dirs, &t.path("v2"), false).unwrap_err().to_string().contains("already installed"));
         assert!(import(&dirs, &t.path("v2"), true).unwrap().replaced);
         assert!(t.read(r"smm\mods\m\mod.json").contains("\"2\""));
+
+        // A replaced mod keeps the feed it was installed from (#48).
+        t.write(r"smm\mods\m\source.json", r#"{"feed":"https://example.com/m/smm.json"}"#);
+        t.write(r"v3\mod.json", r#"{"id":"m","name":"M","version":"3"}"#);
+        import(&dirs, &t.path("v3"), true).unwrap();
+        assert!(t.read(r"smm\mods\m\mod.json").contains("\"3\""));
+        assert_eq!(t.read(r"smm\mods\m\source.json"), r#"{"feed":"https://example.com/m/smm.json"}"#);
 
         t.write(r"empty\readme.txt", "no mod here");
         assert!(import(&dirs, &t.path("empty"), false).unwrap_err().to_string().contains("No mod.json"));

@@ -166,5 +166,11 @@ updates with every release:
 
 `id` must be the mod's id (`mod.json`), `url` points at that version's
 zip. Only `https://` links are accepted. SMM remembers the feed in
-`mods\<id>\source.json`. If a download brings native code (DLLs, exes)
-the installed version didn't have, SMM asks before installing it.
+`mods\<id>\source.json`, and keeps it when you import a zip or folder over
+the mod (a test build, say), so its updates are still found. If a download
+brings native code (DLLs, exes) the installed version didn't have, SMM asks
+before installing it.
+
+Versions compare like semver: `0.10.0` is newer than `0.9.3`, and a
+release is newer than its pre-releases (`0.2.0` > `0.2.0-beta.2` >
+`0.2.0-beta.1`), so a mod's betas update to its final release.
