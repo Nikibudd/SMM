@@ -141,6 +141,9 @@ pub struct App {
     /// A feed check under way: per mod, its result.
     mod_updates_rx: Option<Receiver<Vec<(String, Result<Option<remote::Feed>, String>)>>>,
     last_mod_check: Instant,
+    /// CHECK FOR UPDATES was clicked at this time: once SMM's check and the
+    /// mods' feed check are both done, a toast says what they found.
+    check_report: Option<std::time::SystemTime>,
     /// Wakes the window from worker threads.
     repaint: egui::Context,
 }
@@ -209,6 +212,7 @@ impl App {
             mod_updates: HashMap::new(),
             mod_updates_rx: None,
             last_mod_check: Instant::now(),
+            check_report: None,
             repaint: ctx.clone(),
         };
         app.reload();
@@ -603,6 +607,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_secs(2));
         self.install_update_when_ready(&ctx);
+        self.report_update_check();
         if self.last_mod_check.elapsed() >= MOD_CHECK_EVERY {
             self.check_mod_updates();
         }
@@ -721,17 +726,46 @@ impl App {
                 ui.label(RichText::new("Checking for updates...").color(DIM).size(11.0));
             }
             state => {
-                if profiles::link(ui, "CHECK FOR UPDATES").on_hover_text(match state {
-                    update::State::UpToDate => "Up to date",
-                    update::State::Failed { .. } => "The last check failed",
-                    _ => "",
-                })
-                .clicked()
-                {
+                let smm = match state {
+                    update::State::UpToDate => "SMM is up to date",
+                    update::State::Failed { .. } => "The last SMM check failed",
+                    _ => "Checks for a new SMM version",
+                };
+                if profiles::link(ui, "CHECK FOR UPDATES").on_hover_text(format!("{smm}. Also checks your mods for updates.")).clicked() {
+                    self.check_report = Some(std::time::SystemTime::now());
                     update::check_now();
+                    self.check_mod_updates();
                 }
             }
         }
+    }
+
+    /// After CHECK FOR UPDATES: once SMM's check has finished (or an update
+    /// is already downloading) and no mod feed check is running, says what
+    /// both found. (A new SMM version also shows as the UPDATE TO button.)
+    fn report_update_check(&mut self) {
+        let Some(asked) = self.check_report else { return };
+        let status = update::status();
+        let smm = match &status.state {
+            update::State::Checking => return,
+            update::State::Downloading { .. } | update::State::Ready { .. } => "An SMM update is on its way.".to_owned(),
+            _ if !status.last_checked.is_some_and(|t| t >= asked) => return,
+            update::State::Available(m) => format!("SMM {} is available.", m.version),
+            update::State::Failed { .. } => "Couldn't check for an SMM update.".to_owned(),
+            _ => "SMM is up to date.".to_owned(),
+        };
+        if self.mod_updates_rx.is_some() {
+            return;
+        }
+        self.check_report = None;
+        let n = self.mod_updates.keys().filter(|id| self.mod_by_id(id).is_some()).count();
+        let mods = match n {
+            0 => "Your mods are up to date.".to_owned(),
+            1 => "1 mod can be updated (Library).".to_owned(),
+            n => format!("{n} mods can be updated (Library)."),
+        };
+        let failed = matches!(status.state, update::State::Failed { .. });
+        self.toast(format!("{smm} {mods}"), failed);
     }
 
     /// After UPDATE NOW: once the download is verified, hand over to it and
