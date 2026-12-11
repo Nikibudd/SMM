@@ -51,6 +51,33 @@ changed: in the mod's details, as a red "!" on its row in a profile, and in
 `smm mods` / `smm build`. It goes away when the mod is updated (importing a
 new version records its files again).
 
+## Patches
+
+Two mods that replace the same whole file clash: only the later one in the
+profile's load order works (SMM marks those mods with "!"). Instead, a mod
+can ship edits to a game file in `patches\<game path>.patch.json`:
+
+```json
+{ "edits": [
+    { "append": "dofile( \"$CONTENT_DATA/Scripts/mine.lua\" )" },
+    { "find": "function SurvivalGame.client_onUpdate( self, dt )", "after": "\tMine.tick( self )" }
+] }
+```
+
+- `append` / `prepend` add lines at the end / start; they always fit.
+- `find` (must occur exactly once) with `replace`, `before` or `after`.
+- Texts are a string or a list of lines; line endings follow the file.
+
+SMM applies the patches of all enabled mods in load order, on top of the
+game's file (or of a mod's whole copy of it), every time it builds a
+profile, so they also follow game updates. If a `find` doesn't fit (an
+earlier mod or a game update changed those lines), the build stops before
+anything changes and names the mod, the file and the mods that changed it
+first.
+
+`smm bake <mod folder>` writes a mod's patched files (applied to the
+installed game) to `<mod folder>\standalone\`, for a download without SMM.
+
 ## DLL mods
 
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or
