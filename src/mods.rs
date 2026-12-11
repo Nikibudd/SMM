@@ -80,6 +80,33 @@ impl Mod {
         out.sort();
         Ok(out)
     }
+
+    pub fn patches_dir(&self) -> PathBuf {
+        self.dir.join("patches")
+    }
+
+    /// The mod's patches (see `patch`): (game file it changes, patch file
+    /// relative to `patches_dir`), sorted by game file.
+    pub fn patches(&self) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let root = self.patches_dir();
+        let mut found = Vec::new();
+        if root.is_dir() {
+            walk(&root, Path::new(""), &mut found)?;
+        }
+        let mut out = Vec::new();
+        for rel in found {
+            let Some(target) = crate::patch::target(&rel) else {
+                bail!("Mod {}: {} in patches isn't named <game file>{}", self.id(), rel.display(), crate::patch::SUFFIX);
+            };
+            let top = target.components().next().map(|c| c.as_os_str().to_string_lossy().to_string());
+            if top.is_some_and(|t| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&t))) {
+                bail!("Mod {} patches {}: SMM manages that folder itself", self.id(), target.display());
+            }
+            out.push((target, rel));
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -152,6 +179,24 @@ mod tests {
             mods[0].files().unwrap(),
             [PathBuf::from(r"Data\z.json"), PathBuf::from(r"Survival\Scripts\y.lua")]
         );
+    }
+
+    #[test]
+    fn lists_patches() {
+        let t = TestDir::new("mods-patches");
+        t.write(r"m\mod.json", r#"{ "id": "m", "name": "M" }"#);
+        t.write(r"m\patches\Survival\Scripts\b.lua.patch.json", "{}");
+        t.write(r"m\patches\Data\a.json.patch.json", "{}");
+        let m = Mod::load(&t.path("m")).unwrap();
+        assert_eq!(
+            m.patches().unwrap(),
+            [
+                (PathBuf::from(r"Data\a.json"), PathBuf::from(r"Data\a.json.patch.json")),
+                (PathBuf::from(r"Survival\Scripts\b.lua"), PathBuf::from(r"Survival\Scripts\b.lua.patch.json")),
+            ]
+        );
+        t.write(r"m\patches\Data\c.lua", "");
+        assert!(m.patches().unwrap_err().to_string().contains("isn't named"));
     }
 
     #[test]

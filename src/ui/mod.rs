@@ -383,7 +383,7 @@ impl App {
                     let _ = p.save(&dirs.profiles());
                 }
                 let mut msg = format!("Started Scrap Mechanic with \"{}\"", profile.name);
-                if report.bundle_reset && report.overrides > 0 {
+                if report.bundle_reset && report.overrides + report.patched > 0 {
                     msg.push_str(". Mods changed, so loading takes a bit longer this time");
                 }
                 if !report.conflicts.is_empty() {

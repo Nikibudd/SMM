@@ -21,6 +21,7 @@ mod instance;
 mod launch;
 mod library;
 mod mods;
+mod patch;
 mod profile;
 mod remote;
 #[cfg(test)]

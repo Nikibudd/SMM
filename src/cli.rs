@@ -33,7 +33,8 @@ const USAGE: &str = "Usage:
   smm enable <profile> <mod>...
   smm disable <profile> <mod>...
   smm build <profile>
-  smm launch <profile>";
+  smm launch <profile>
+  smm bake <mod folder>   (patches applied to the game's files, into <mod folder>\\standalone)";
 
 pub fn run(args: &[String]) -> Result<()> {
     let dirs = Dirs::from_env()?;
@@ -148,7 +149,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("Copied {} cache files", report.cache_copied);
             }
             println!("{} files from mods", report.overrides);
-            if report.bundle_reset && report.overrides > 0 {
+            if report.patched > 0 {
+                println!("{} files patched", report.patched);
+            }
+            if report.bundle_reset && report.overrides + report.patched > 0 {
                 println!("Mod files changed: the next start re-reads scripts and text (takes a bit longer once)");
             }
             for (rel, ids) in &report.conflicts {
@@ -162,6 +166,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 crate::launch::start(&dirs, &game, name, &slots)?;
                 println!("Started Scrap Mechanic with profile {name:?}");
             }
+            Ok(())
+        }
+        (Some("bake"), Some(dir)) if args.len() == 2 => {
+            let game = game::find()?;
+            let m = mods::Mod::load(std::path::Path::new(dir))?;
+            let files = instance::bake(&game, &m)?;
+            for rel in &files {
+                println!("standalone\\{}", rel.display());
+            }
+            println!("Baked {} patched files of {} for game build {}", files.len(), m.id(), game.build_id);
             Ok(())
         }
         (Some("watch"), Some(name)) if args.len() == 3 => {

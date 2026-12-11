@@ -40,6 +40,9 @@ pub fn import(dirs: &Dirs, source: &Path, replace: bool) -> Result<Imported> {
         let root = mod_root(&staging)?;
         let m = Mod::load(&root)?;
         m.files()?; // validates the file list (no Cache / Logs)
+        for (_, rel) in m.patches()? {
+            crate::patch::Patch::load(&m.patches_dir().join(rel))?;
+        }
         let target = dirs.mods().join(m.id());
         let replaced = target.exists();
         if replaced && !replace {

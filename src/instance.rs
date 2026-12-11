@@ -61,6 +61,8 @@ pub struct Plan {
     /// Files changed by more than one mod -> all of them, in load order
     /// (the last one wins).
     pub conflicts: BTreeMap<PathBuf, Vec<String>>,
+    /// Patched files -> (mod id, patch file) in load order (see `patch`).
+    pub patches: BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
 }
 
 pub fn plan(profile: &Profile, mods: &[Mod]) -> Result<Plan> {
@@ -76,8 +78,74 @@ pub fn plan(profile: &Profile, mods: &[Mod]) -> Result<Plan> {
                 plan.conflicts.entry(rel).or_insert_with(|| vec![previous]).push(id.clone());
             }
         }
+        for (target, rel) in m.patches()? {
+            plan.patches.entry(target).or_default().push((id.clone(), m.patches_dir().join(rel)));
+        }
     }
     Ok(plan)
+}
+
+/// For a mod's download without SMM: applies the mod's patches to the
+/// installed game's files (on top of its own whole files, if it has any)
+/// and writes the results to `<mod>\standalone\`, replacing what was there.
+/// Returns the files written, relative to `standalone`.
+pub fn bake(game: &Game, m: &Mod) -> Result<Vec<PathBuf>> {
+    let mut plan = Plan::default();
+    for rel in m.files()? {
+        let source = m.files_dir().join(&rel);
+        plan.files.insert(rel, (m.id().to_string(), source));
+    }
+    for (target, rel) in m.patches()? {
+        plan.patches.entry(target).or_default().push((m.id().to_string(), m.patches_dir().join(rel)));
+    }
+    let patched = apply_patches(game, &plan)?;
+    let out = m.dir.join("standalone");
+    Guard::new(game).check(&std::path::absolute(&out)?)?;
+    remove_tree(&out)?;
+    for (rel, (_, text)) in &patched {
+        let path = out.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, text).with_context(|| format!("Couldn't write {}", path.display()))?;
+    }
+    Ok(patched.into_keys().collect())
+}
+
+/// The patched files' new contents: path -> (mod ids, text). Fails with a
+/// clear message when a patch doesn't fit.
+pub fn apply_patches(game: &Game, plan: &Plan) -> Result<BTreeMap<PathBuf, (String, String)>> {
+    let mut out = BTreeMap::new();
+    for (rel, list) in &plan.patches {
+        // The file as the game or the mod replacing it has it.
+        let (base, mut changed_by) = match plan.files.get(rel) {
+            Some((id, source)) => (source.clone(), vec![id.clone()]),
+            None => (game.dir.join(rel), Vec::new()),
+        };
+        if !base.is_file() {
+            bail!("Mod {} patches {}, which the game doesn't have", list[0].0, rel.display());
+        }
+        let bytes = std::fs::read(&base).with_context(|| format!("Couldn't read {}", base.display()))?;
+        let mut text = String::from_utf8(bytes).map_err(|_| anyhow!("{} isn't text, so it can't be patched", rel.display()))?;
+        for (id, path) in list {
+            let patch = crate::patch::Patch::load(path)?;
+            text = patch.apply(&text).map_err(|why| {
+                let hint = if changed_by.is_empty() {
+                    format!("Maybe a game update changed that file: look for a newer version of {id}.")
+                } else {
+                    format!(
+                        "{} changed this file first: switch one of them off or change the load order.",
+                        changed_by.join(", ")
+                    )
+                };
+                anyhow!("The patch from {id} for {} doesn't fit: {why}. {hint}", rel.display())
+            })?;
+            changed_by.push(id.clone());
+        }
+        let ids = list.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", ");
+        out.insert(rel.clone(), (ids, text));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +154,8 @@ pub struct Report {
     pub full: bool,
     pub linked: usize,
     pub overrides: usize,
+    /// Files changed by patches.
+    pub patched: usize,
     pub cache_copied: usize,
     /// Whether the instance's raw bundle was reset, so the next start reads
     /// all scripts and text from the files (slower once).
@@ -146,6 +216,8 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
     let mut plan = plan(profile, mods)?;
     // DLL mods: SMM's loader and the original runtime DLL (see `dll`).
     crate::dll::add_loader(&mut plan, game, &dirs.root)?;
+    // Before anything changes: a patch that doesn't fit keeps the last build.
+    let patched = apply_patches(game, &plan)?;
     let mut report = Report { cache_copied: sync_cache(game, dirs, &guard)?, ..Default::default() };
 
     let inst = dirs.instance(&profile.name);
@@ -153,8 +225,9 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
     let old = read_state(&inst).filter(|s| {
         s.layout == LAYOUT && s.game_dir == game.dir && s.build_id == game.build_id && inst.join(EXE).is_file()
     });
-    let overrides: BTreeMap<PathBuf, String> =
+    let mut overrides: BTreeMap<PathBuf, String> =
         plan.files.iter().map(|(rel, (id, _))| (rel.clone(), id.clone())).collect();
+    overrides.extend(patched.iter().map(|(rel, (ids, _))| (rel.clone(), ids.clone())));
     let fingerprint = fingerprint(&plan)?;
     let old_fingerprint = old.as_ref().map(|s| s.fingerprint.clone());
 
@@ -188,20 +261,29 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
             Ok(())
         })?;
     }
+    for (rel, (_, text)) in &patched {
+        replace_with(&inst.join(rel), &guard, |p| {
+            std::fs::write(p, text).with_context(|| format!("Couldn't write {}", p.display()))
+        })?;
+    }
     if old_fingerprint.as_ref() != Some(&fingerprint) {
-        reset_raw_bundle(&inst.join("Cache"), &dirs.cache(), plan.files.is_empty(), &guard)?;
+        reset_raw_bundle(&inst.join("Cache"), &dirs.cache(), overrides.is_empty(), &guard)?;
         report.bundle_reset = true;
     }
     report.overrides = plan.files.len();
+    report.patched = patched.len();
     report.conflicts = plan.conflicts;
     write_state(&inst, game, &overrides, &fingerprint)?;
     Ok(report)
 }
 
-/// One line per mod file: path, mod, size and modification time.
+/// One line per mod file and patch: path, mod, size and modification time.
 fn fingerprint(plan: &Plan) -> Result<Vec<String>> {
+    let patches = plan.patches.iter().flat_map(|(rel, list)| list.iter().map(move |(id, p)| (rel, (id, p))));
     plan.files
         .iter()
+        .map(|(rel, (id, source))| (rel, (id, source)))
+        .chain(patches)
         .map(|(rel, (id, source))| {
             let meta = std::fs::metadata(source).with_context(|| format!("Couldn't read {}", source.display()))?;
             let mtime = meta
@@ -624,6 +706,89 @@ mod tests {
         assert_eq!(p.conflicts[Path::new(r"Data\Scripts\MenuGame.lua")], ["day", "extra"]);
         assert_eq!(p.files[Path::new(r"Data\Scripts\MenuGame.lua")].0, "extra");
         assert!(plan(&profile(&["missing"]), &mods).unwrap_err().to_string().contains("isn't installed"));
+    }
+
+    #[test]
+    fn patches_stack_on_the_game_file_and_on_whole_file_mods() {
+        let t = TestDir::new("patches");
+        let (game, dirs) = setup(&t);
+        t.write(r"game\Survival\Scripts\game\SurvivalGame.lua", "local a = 1\r\nfunction f()\r\nend\r\n");
+        let append = |id: &str, line: &str| {
+            t.write(&format!(r"smm\mods\{id}\mod.json"), &format!(r#"{{"id":"{id}","name":"{id}"}}"#));
+            t.write(
+                &format!(r"smm\mods\{id}\patches\Survival\Scripts\game\SurvivalGame.lua.patch.json"),
+                &format!(r#"{{ "edits": [ {{ "append": "{line}" }} ] }}"#),
+            );
+        };
+        append("keys", "keys()");
+        append("cmds", "cmds()");
+        let survival = r"smm\instances\test\Survival\Scripts\game\SurvivalGame.lua";
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+
+        let report = build(&game, &dirs, &profile(&["keys", "cmds"]), &mods).unwrap();
+        assert_eq!(report.patched, 1);
+        assert!(report.bundle_reset);
+        assert_eq!(t.read(survival), "local a = 1\r\nfunction f()\r\nend\r\nkeys()\r\ncmds()\r\n");
+        assert_eq!(t.read(r"game\Survival\Scripts\game\SurvivalGame.lua"), "local a = 1\r\nfunction f()\r\nend\r\n");
+
+        // On top of a mod that replaces the whole file.
+        t.write(r"smm\mods\whole\mod.json", r#"{"id":"whole","name":"Whole"}"#);
+        t.write(r"smm\mods\whole\files\Survival\Scripts\game\SurvivalGame.lua", "local a = 2\r\n");
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        build(&game, &dirs, &profile(&["cmds", "whole"]), &mods).unwrap();
+        assert_eq!(t.read(survival), "local a = 2\r\ncmds()\r\n");
+
+        // Switched off: the game's file again.
+        build(&game, &dirs, &profile(&[]), &mods).unwrap();
+        let rel = r"Survival\Scripts\game\SurvivalGame.lua";
+        assert!(same_file(&dirs.instance("test").join(rel), &game.dir.join(rel)).unwrap());
+    }
+
+    #[test]
+    fn a_patch_that_doesnt_fit_stops_the_build_and_keeps_the_last_one() {
+        let t = TestDir::new("patch-conflict");
+        let (game, dirs) = setup(&t);
+        t.write(r"game\Survival\Scripts\game\SurvivalGame.lua", "local a = 1\n");
+        for (id, find, to) in [("first", "local a = 1", "local a = 2"), ("second", "local a = 1", "local a = 3")] {
+            t.write(&format!(r"smm\mods\{id}\mod.json"), &format!(r#"{{"id":"{id}","name":"{id}"}}"#));
+            t.write(
+                &format!(r"smm\mods\{id}\patches\Survival\Scripts\game\SurvivalGame.lua.patch.json"),
+                &format!(r#"{{ "edits": [ {{ "find": "{find}", "replace": "{to}" }} ] }}"#),
+            );
+        }
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        build(&game, &dirs, &profile(&["first"]), &mods).unwrap();
+        let survival = r"smm\instances\test\Survival\Scripts\game\SurvivalGame.lua";
+        assert_eq!(t.read(survival), "local a = 2\n");
+
+        let err = build(&game, &dirs, &profile(&["first", "second"]), &mods).unwrap_err().to_string();
+        assert!(err.contains("The patch from second"), "{err}");
+        assert!(err.contains("first changed this file first"), "{err}");
+        assert_eq!(t.read(survival), "local a = 2\n", "last build kept");
+
+        // Alone it fits; a game update that changed the lines is named as the likely cause.
+        build(&game, &dirs, &profile(&["second"]), &mods).unwrap();
+        assert_eq!(t.read(survival), "local a = 3\n");
+        t.write(r"game\Survival\Scripts\game\SurvivalGame.lua", "local b = 1\n");
+        let err = build(&game, &dirs, &profile(&["second"]), &mods).unwrap_err().to_string();
+        assert!(err.contains("game update"), "{err}");
+    }
+
+    #[test]
+    fn bakes_a_mods_patches_for_its_download_without_smm() {
+        let t = TestDir::new("bake");
+        let (game, _) = setup(&t);
+        t.write(r"m\mod.json", r#"{"id":"m","name":"M"}"#);
+        t.write(r"m\patches\Survival\Scripts\game\SurvivalGame.lua.patch.json", r#"{ "edits": [ { "append": "m()" } ] }"#);
+        t.write(r"m\files\Data\Scripts\MenuGame.lua", "own menu");
+        t.write(r"m\patches\Data\Scripts\MenuGame.lua.patch.json", r#"{ "edits": [ { "find": "own", "replace": "patched" } ] }"#);
+        t.write(r"m\standalone\stale.lua", "old");
+        let m = Mod::load(&t.path("m")).unwrap();
+        let files = bake(&game, &m).unwrap();
+        assert_eq!(files, [PathBuf::from(r"Data\Scripts\MenuGame.lua"), PathBuf::from(r"Survival\Scripts\game\SurvivalGame.lua")]);
+        assert_eq!(t.read(r"m\standalone\Survival\Scripts\game\SurvivalGame.lua"), "vanilla survival\nm()\n");
+        assert_eq!(t.read(r"m\standalone\Data\Scripts\MenuGame.lua"), "patched menu", "on top of its own file");
+        assert!(!t.path(r"m\standalone\stale.lua").exists());
     }
 
     #[test]
