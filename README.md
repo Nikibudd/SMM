@@ -161,6 +161,27 @@ cargo build --release
 CI builds with MSVC. Locally the GNU toolchain works too:
 `cargo +stable-x86_64-pc-windows-gnu build --release` with MinGW on `PATH`.
 
+**Dev builds** (#58): every build that isn't made by the release workflow
+keeps its data in `%LOCALAPPDATA%\SMM-dev` instead of `%LOCALAPPDATA%\SMM`
+and never updates itself, so developing SMM never changes the installed
+one. Its first start copies the installed SMM's library and profiles and
+links its game Cache copy (no 5 GB copy). It says DEV in the sidebar and
+"(dev)" in the title. With [Task](https://taskfile.dev) (`scoop install task`):
+
+| Command | What |
+|---|---|
+| `task dev` | build the dev SMM (`target\smm-dev.exe`) and start it |
+| `task build` | build it without starting |
+| `task test` | run the tests |
+| `task cli -- <args>` | its command line, e.g. `task cli -- profiles` |
+| `task reset-dev` | delete `SMM-dev` (asks first); the next start copies the library and profiles again |
+
+`smm-dev.exe` doesn't block the next build while it runs. Without Task:
+`powershell -File tools\dev.ps1 [-Test] [-Run]`. Don't delete `SMM-dev`
+with `Remove-Item -Recurse`: its `cache` is a junction to the installed
+SMM's cache (`task reset-dev` removes only the link).
+`SMM_HOME` still picks any data folder.
+
 ## Releases
 
 Every push builds an installer and a portable exe as a workflow artifact.
