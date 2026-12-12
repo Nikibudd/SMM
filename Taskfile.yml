@@ -1,0 +1,37 @@
+# Dev tasks for SMM (https://taskfile.dev, `scoop install task`).
+# Dev builds use %LOCALAPPDATA%\SMM-dev and never touch the installed SMM
+# (see README, "Dev builds").
+version: "3"
+
+tasks:
+  default:
+    desc: List the tasks
+    cmds:
+      - task --list
+
+  dev:
+    desc: Build the dev SMM and start it (target\smm-dev.exe)
+    cmds:
+      - powershell -NoProfile -File tools/dev.ps1 -Run
+
+  build:
+    desc: Build the dev SMM without starting it
+    cmds:
+      - powershell -NoProfile -File tools/dev.ps1
+
+  test:
+    desc: Run the tests
+    cmds:
+      - powershell -NoProfile -File tools/dev.ps1 -TestOnly
+
+  cli:
+    desc: "Run the dev SMM's command line, e.g. task cli -- profiles"
+    deps: [build]
+    cmds:
+      - powershell -NoProfile -File tools/dev.ps1 -Cli {{.CLI_ARGS}}
+
+  reset-dev:
+    desc: Delete the dev data (SMM-dev); the next start copies the installed SMM's library and profiles again
+    prompt: Delete %LOCALAPPDATA%\SMM-dev (dev library, profiles and game copies)?
+    cmds:
+      - powershell -NoProfile -File tools/dev.ps1 -Reset

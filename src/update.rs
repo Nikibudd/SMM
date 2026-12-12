@@ -111,7 +111,10 @@ pub fn init(notify: impl Fn() + Send + Sync + 'static) {
     let _ = std::fs::remove_file(old_exe_path(&exe));
     let _ = EXE.set(exe);
     let _ = NOTIFY.set(Box::new(notify));
-    spawn_auto_checker();
+    // Dev builds never replace themselves with a release (#58).
+    if crate::dirs::RELEASE {
+        spawn_auto_checker();
+    }
 }
 
 pub fn exe_path() -> PathBuf {
@@ -180,6 +183,11 @@ pub fn check_now() {
 }
 
 fn run_check() {
+    if !crate::dirs::RELEASE {
+        STATUS.lock().unwrap().last_checked = Some(SystemTime::now());
+        changed();
+        return;
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -228,6 +236,9 @@ fn parse_manifest(body: &[u8]) -> Result<Manifest> {
 /// "Update now": downloads the update for the version found by the last
 /// check. When it's verified, the state becomes `Ready`.
 pub fn start_download() {
+    if !crate::dirs::RELEASE {
+        return;
+    }
     let manifest = match status().state {
         State::Available(m) | State::Failed { manifest: Some(m), .. } => m,
         _ => return,

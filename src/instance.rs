@@ -338,7 +338,7 @@ fn make_instance_cache(cache: &Path, shared: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -491,7 +491,7 @@ fn collect_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Creates a directory junction at `link` pointing to `target`.
-fn link_dir(link: &Path, target: &Path) -> Result<()> {
+pub fn link_dir(link: &Path, target: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

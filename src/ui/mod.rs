@@ -36,7 +36,7 @@ const SIDEBAR_W: f32 = 220.0;
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Scrap Mechanic Mod Manager")
+            .with_title(if crate::dirs::RELEASE { "Scrap Mechanic Mod Manager" } else { "Scrap Mechanic Mod Manager (dev)" })
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
@@ -659,7 +659,15 @@ impl App {
             }
             ui.add_space(4.0);
             ui.vertical(|ui| {
-                ui.label(spaced("SMM", 22.0, 4.0, TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(spaced("SMM", 22.0, 4.0, TEXT));
+                    if !crate::dirs::RELEASE {
+                        ui.label(spaced("DEV", 13.0, 2.0, ACCENT)).on_hover_text(format!(
+                            "A development build: its own data in {}, never updates itself. Your installed SMM isn't touched.",
+                            self.dirs.root.display()
+                        ));
+                    }
+                });
                 ui.label(RichText::new("Scrap Mechanic Mod Manager").color(MUTED).size(11.0));
             });
         });
@@ -681,7 +689,11 @@ impl App {
         let bottom = ui.max_rect();
         let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 200.0), bottom.max);
         let mut s = ui.new_child(UiBuilder::new().max_rect(status).layout(egui::Layout::bottom_up(Align::Min)));
-        s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        if crate::dirs::RELEASE {
+            s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        } else {
+            s.label(RichText::new(format!("Dev build · data in {}", self.dirs.root.display())).color(DIM).size(11.0));
+        }
         self.update_line(&mut s);
         if !self.skin.game_fonts {
             s.label(RichText::new("Game fonts not found: plain look").color(DIM).size(11.0));
@@ -752,6 +764,7 @@ impl App {
             _ if !status.last_checked.is_some_and(|t| t >= asked) => return,
             update::State::Available(m) => format!("SMM {} is available.", m.version),
             update::State::Failed { .. } => "Couldn't check for an SMM update.".to_owned(),
+            _ if !crate::dirs::RELEASE => "Dev build: SMM itself isn't updated.".to_owned(),
             _ => "SMM is up to date.".to_owned(),
         };
         if self.mod_updates_rx.is_some() {
