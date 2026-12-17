@@ -223,6 +223,7 @@ impl App {
                         p.add(&id);
                     });
                     self.toast(format!("Added {} to \"{t}\"", m.manifest.name), false);
+                    self.meet_needs(t, true);
                 }
             }
             None => {
@@ -300,6 +301,22 @@ impl App {
             if !m.manifest.description.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&m.manifest.description).color(TEXT).size(14.0));
+            }
+            if !m.manifest.depends.is_empty() {
+                ui.add_space(12.0);
+                ui.label(spaced("NEEDS", 13.0, 2.0, MUTED));
+                for d in &m.manifest.depends {
+                    let (state, colour) = match crate::depends::installed_need(d, &self.mods) {
+                        None => ("installed".to_owned(), MUTED),
+                        Some(crate::depends::Need::TooOld(have)) => (format!("you have {have}: updated on PLAY"), ACCENT),
+                        Some(_) if d.url.is_empty() => ("not installed".to_owned(), DANGER),
+                        Some(_) => ("not installed: installed on PLAY".to_owned(), ACCENT),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::depends::label(d, &self.mods)).color(TEXT).size(13.5));
+                        ui.label(RichText::new(state).color(colour).size(12.5));
+                    });
+                }
             }
             if !m.native.is_empty() {
                 ui.add_space(12.0);

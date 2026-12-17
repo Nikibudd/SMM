@@ -11,6 +11,7 @@
 
 mod baseline;
 mod cli;
+mod depends;
 mod dirs;
 mod dll;
 mod game;
