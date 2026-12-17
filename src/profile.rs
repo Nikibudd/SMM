@@ -190,6 +190,10 @@ pub fn rename(dirs: &Dirs, old: &str, new: &str) -> Result<()> {
     if from.exists() {
         std::fs::rename(&from, &to).with_context(|| format!("Couldn't rename {}", from.display()))?;
     }
+    let (from, to) = (crate::instance::kept_dir(dirs, old), crate::instance::kept_dir(dirs, new));
+    if from.exists() {
+        std::fs::rename(&from, &to).with_context(|| format!("Couldn't rename {}", from.display()))?;
+    }
     std::fs::remove_file(path(&dirs.profiles(), old))?;
     p.save(&dirs.profiles())
 }
@@ -221,6 +225,11 @@ pub fn delete(dirs: &Dirs, name: &str) -> Result<()> {
         let trash = dirs.instances().join(format!("{DELETING}{nanos}"));
         std::fs::rename(&inst, &trash)
             .with_context(|| format!("Couldn't delete the game copy of \"{name}\" (is the game running from it?)"))?;
+    }
+    let kept = crate::instance::kept_dir(dirs, name);
+    if kept.exists() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::fs::rename(&kept, dirs.instances().join(format!("{DELETING}kept-{nanos}")))?;
     }
     let file = path(&dirs.profiles(), name);
     if file.exists() {

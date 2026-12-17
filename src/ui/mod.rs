@@ -410,6 +410,7 @@ impl App {
     fn launch_now(&mut self, ctx: &egui::Context, name: &str) {
         // mods that were just downloaded for it
         self.meet_needs(name, false);
+        self.refresh_game();
         let Ok(game) = self.game.clone() else { return };
         let Some(profile) = self.profile(name).cloned() else { return };
         let (tx, rx) = mpsc::channel();
@@ -525,6 +526,25 @@ impl App {
             self.steam_running = game::process_running("steam.exe");
             self.game_running = game::process_running("ScrapMechanic.exe");
             self.last_poll = Instant::now();
+            if !self.busy() {
+                self.refresh_game();
+            }
+        }
+    }
+
+    /// Finds the game again: Steam may have updated it (a new build id)
+    /// since SMM started (#64).
+    fn refresh_game(&mut self) {
+        let found = game::find().map_err(|e| format!("{e:#}"));
+        let changed = match (&found, &self.game) {
+            (Ok(a), Ok(b)) => a.build_id != b.build_id || a.dir != b.dir,
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => true,
+            (Err(_), Err(_)) => false,
+        };
+        if changed {
+            self.game = found;
+            // the game files mods replace may have changed (`baseline`)
+            self.reload();
         }
     }
 
@@ -962,7 +982,7 @@ impl App {
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new(format!(
-                                "The game copy of \"{name}\" is deleted and built again on the next launch. Use this if the game misbehaves with this profile."
+                                "The game copy of \"{name}\" is deleted and built again on the next launch. What mods saved in it (like map images) is kept. Use this if the game misbehaves with this profile."
                             ))
                             .color(MUTED)
                             .size(14.0),
@@ -970,7 +990,11 @@ impl App {
                         ui.add_space(18.0);
                         let (ok, cancel) = dialog_buttons(ui, &self.skin, "REBUILD", false);
                         if ok || enter {
-                            match instance::remove_tree(&self.dirs.instance(name)) {
+                            let removed = match &self.game {
+                                Ok(game) => instance::remove_keeping_saves(game, &self.dirs, name),
+                                Err(_) => instance::remove_tree(&self.dirs.instance(name)),
+                            };
+                            match removed {
                                 Ok(()) => self.toast("Game copy removed; it's rebuilt on the next launch", false),
                                 Err(e) => self.toast(format!("{e:#}"), true),
                             }

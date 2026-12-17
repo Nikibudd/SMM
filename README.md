@@ -41,7 +41,11 @@ Early development. Proof of concept findings:
 
 ## Game updates
 
-After a game update SMM rebuilds every profile's game copy. A mod that
+After a game update SMM rebuilds every profile's game copy (the window
+notices the new build while it's open). Files that mods saved in the copy
+while playing, like a map mod's images, are kept: everything that is neither
+a game file nor a mod file waits in `instances\.kept-<profile>` during the
+rebuild (also after REBUILD, until the next build). A mod that
 replaces whole game files (a `.lua`, a layout) still ships them as they were
 when it was made, so it would silently undo the update's changes there. SMM
 remembers what each game file a mod replaces looked like (`mods\<id>\base.json`,
