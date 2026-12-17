@@ -92,6 +92,26 @@ apply at the next game start. `smm settings <profile> <mod> [key=value...]`
 does the same from the command line, and `smm bake` puts the defaults into
 the mod's download without SMM.
 
+## Mods that need other mods
+
+A mod lists the mods it needs in `mod.json`:
+
+```json
+"depends": [{ "id": "smm-ui", "version": "0.1.0", "url": "https://nikibudd-sm-mods.pages.dev/smm-ui/smm.json" }]
+```
+
+`version` is the oldest version that works and `url` the needed mod's feed;
+both are optional. Switching the mod on in a profile (or adding it) also
+switches on what it needs, placed before it in the load order; a needed mod
+that isn't in the library, or is older than `version`, is installed or
+updated from its feed (also when the mod itself is installed from a link).
+PLAY waits for those downloads. Switching off or removing a mod that others
+need asks to switch those off too. A need that still isn't met stops the
+build with a message naming it. The profile's mod list shows what each mod
+needs (a red mark when something's missing), the library shows it per mod;
+`smm enable` / `smm build` do the same, and `smm mods` lists the needs.
+SMM versions before 0.8 ignore the field.
+
 ## DLL mods
 
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or

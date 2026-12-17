@@ -220,6 +220,7 @@ fn same_volume(a: &Path, b: &Path) -> Result<()> {
 
 /// Builds (or updates) the instance for `profile`.
 pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Result<Report> {
+    crate::depends::check(profile, mods)?;
     let guard = Guard::new(game);
     guard.check(&dirs.root)?;
     same_volume(&game.dir, &dirs.root)?;

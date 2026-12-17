@@ -18,7 +18,7 @@ use crate::mods::{self, Mod};
 use crate::profile::{self, Profile};
 use crate::remote;
 use crate::update::{self, Applied};
-use crate::{icon, instance};
+use crate::{depends, icon, instance};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke,
     TextureHandle, TextureOptions, Ui, UiBuilder,
@@ -87,6 +87,8 @@ enum Dialog {
     NativeCode { download: remote::Download, name: String, files: Vec<String>, replace: bool },
     /// Pick the profiles a mod is in.
     AddToProfiles(String),
+    /// Switching off (or removing) a mod that switched-on mods need.
+    NeededBy { profile: String, id: String, by: Vec<String>, remove: bool },
     /// A newer SMM is available: update now (#9).
     Update,
     /// First start after an update: the version we came from.
@@ -133,6 +135,9 @@ pub struct App {
     /// The profile being launched, and the launch's messages.
     task: Option<(String, Receiver<Task>)>,
     progress: String,
+    /// PLAY was pressed but mods it needs are downloading first: launch
+    /// this profile once they're in (`poll`).
+    launch_after: Option<String>,
     toast: Option<Toast>,
     steam_running: bool,
     game_running: bool,
@@ -213,6 +218,7 @@ impl App {
             dialog: None,
             task: None,
             progress: String::new(),
+            launch_after: None,
             toast: None,
             steam_running: false,
             game_running: false,
@@ -362,10 +368,48 @@ impl App {
     }
 
     fn can_launch(&self) -> bool {
-        self.game.is_ok() && !self.busy() && !self.game_running
+        self.game.is_ok() && !self.busy() && !self.game_running && self.launch_after.is_none()
     }
 
+    /// Mods the profile's switched-on mods need: switches on the installed
+    /// ones and downloads the missing or too old ones. Returns whether
+    /// downloads were started.
+    fn meet_needs(&mut self, name: &str, fetch: bool) -> bool {
+        let mods = self.mods.clone();
+        let mut on = Vec::new();
+        if self.profile(name).is_some_and(|p| !depends::problems(p, &mods).is_empty()) {
+            self.edit_profile(name, |p| on = depends::switch_on_needed(p, &mods));
+        }
+        let fetch = if fetch { self.profile(name).map(|p| depends::profile_fetch(p, &mods)).unwrap_or_default() } else { Vec::new() };
+        for f in &fetch {
+            self.download_mod(f.url.clone(), f.update.then(|| f.id.clone()));
+        }
+        let names = |ids: Vec<&String>| ids.iter().map(|id| depends::name(&mods, id)).collect::<Vec<_>>().join(", ");
+        let mut msg = Vec::new();
+        if !on.is_empty() {
+            msg.push(format!("Switched on {}", names(on.iter().collect())));
+        }
+        if !fetch.is_empty() {
+            msg.push(format!("Installing {}", names(fetch.iter().map(|f| &f.id).collect())));
+        }
+        if !msg.is_empty() {
+            self.toast(format!("{}: other mods in \"{name}\" need {}", msg.join(". "), if on.len() + fetch.len() == 1 { "it" } else { "them" }), false);
+        }
+        !fetch.is_empty()
+    }
+
+    /// PLAY: first what the mods need, then `launch_now`.
     fn launch(&mut self, ctx: &egui::Context, name: &str) {
+        if self.meet_needs(name, true) {
+            self.launch_after = Some(name.to_owned());
+            return;
+        }
+        self.launch_now(ctx, name);
+    }
+
+    fn launch_now(&mut self, ctx: &egui::Context, name: &str) {
+        // mods that were just downloaded for it
+        self.meet_needs(name, false);
         let Ok(game) = self.game.clone() else { return };
         let Some(profile) = self.profile(name).cloned() else { return };
         let (tx, rx) = mpsc::channel();
@@ -448,6 +492,14 @@ impl App {
         if self.mod_download.is_none() && self.dialog.is_none() && !self.mod_queue.is_empty() {
             let (url, update_of) = self.mod_queue.remove(0);
             self.start_mod_download(url, update_of);
+        }
+        // PLAY waited for needed mods: they're in (or failed: then the
+        // build says what's missing).
+        if self.mod_download.is_none() && self.dialog.is_none() && self.mod_queue.is_empty() {
+            if let Some(name) = self.launch_after.take() {
+                let ctx = self.repaint.clone();
+                self.launch_now(&ctx, &name);
+            }
         }
         if let Some(rx) = &self.mod_updates_rx {
             if let Ok(results) = rx.try_recv() {
@@ -599,7 +651,19 @@ impl App {
             Ok(got) => {
                 self.mod_updates.remove(&got.id);
                 self.reload();
-                let from = if d.feed.is_some() { ": SMM will offer its updates" } else { "" };
+                // what it needs and isn't installed (or is too old)
+                let fetch = self.mod_by_id(&got.id).map(|m| depends::to_fetch(&m.manifest.depends, &self.mods)).unwrap_or_default();
+                for f in &fetch {
+                    self.download_mod(f.url.clone(), f.update.then(|| f.id.clone()));
+                }
+                let from = if !fetch.is_empty() {
+                    let names: Vec<String> = fetch.iter().map(|f| depends::name(&self.mods, &f.id)).collect();
+                    format!(", installing {} too: it needs {}", names.join(", "), if names.len() == 1 { "it" } else { "them" })
+                } else if d.feed.is_some() {
+                    ": SMM will offer its updates".to_owned()
+                } else {
+                    String::new()
+                };
                 self.toast(format!("{} {}{from}", if got.replaced { "Updated" } else { "Installed" }, got.name), false);
                 self.selected_mod = Some(got.id);
             }
@@ -1122,6 +1186,40 @@ impl App {
                             keep = false;
                         }
                     }
+                    Dialog::NeededBy { profile, id, by, remove } => {
+                        let names: Vec<String> = by.iter().map(|b| depends::name(&self.mods, b)).collect();
+                        let this = depends::name(&self.mods, id);
+                        ui.label(spaced("NEEDED BY OTHER MODS", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let (verb, them) = if names.len() == 1 { ("needs", "it") } else { ("need", "them") };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {verb} {this}. {} {this} and switch {them} off too?",
+                                names.join(", "),
+                                if *remove { "Remove" } else { "Switch off" }
+                            ))
+                            .color(MUTED)
+                            .size(14.0),
+                        );
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, if *remove { "REMOVE" } else { "SWITCH OFF" }, true);
+                        if ok || enter {
+                            let (id, by, remove) = (id.clone(), by.clone(), *remove);
+                            self.edit_profile(profile, |p| {
+                                for b in &by {
+                                    p.set_enabled(b, false);
+                                }
+                                if remove {
+                                    p.remove(&id);
+                                } else {
+                                    p.set_enabled(&id, false);
+                                }
+                            });
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
                     Dialog::AddToProfiles(id) => {
                         let name = self.mod_by_id(id).map(|m| m.manifest.name.clone()).unwrap_or_else(|| id.clone());
                         ui.label(spaced("ADD TO PROFILES", 20.0, 2.0, TEXT));
@@ -1147,6 +1245,9 @@ impl App {
                                         prof.add(&id);
                                     }
                                 });
+                                if !inside {
+                                    self.meet_needs(&p, true);
+                                }
                             }
                             ui.add_space(4.0);
                         }

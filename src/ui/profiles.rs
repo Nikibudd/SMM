@@ -2,7 +2,7 @@
 
 use super::skin::*;
 use super::{ago, App, Dialog, Page, Tab};
-use crate::instance;
+use crate::{depends, instance};
 use crate::profile::{self, Profile};
 use eframe::egui::{
     self, pos2, vec2, Align, CornerRadius, CursorIcon, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -88,7 +88,13 @@ impl App {
         let bar = Rect::from_min_max(pos2(rect.left() + 16.0, rect.bottom() - 60.0), pos2(rect.right() - 16.0, rect.bottom() - 14.0));
         let mut b = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
         let launching = self.task.as_ref().is_some_and(|(n, _)| n == name);
-        let label = if launching { self.progress.clone() } else { "PLAY".into() };
+        let label = if launching {
+            self.progress.clone()
+        } else if self.launch_after.as_deref() == Some(name) {
+            "INSTALLING MODS...".into()
+        } else {
+            "PLAY".into()
+        };
         if gold_button(&mut b, &self.skin, &label, vec2(bar.width() - 44.0, bar.height()), self.can_launch()).clicked() {
             self.launch(ctx, name);
         }
@@ -192,6 +198,8 @@ impl App {
                 let launching = self.task.as_ref().is_some_and(|(n, _)| n == name);
                 let label = if launching {
                     self.progress.clone()
+                } else if self.launch_after.as_deref() == Some(name) {
+                    "INSTALLING MODS...".into()
                 } else if self.game_running {
                     "GAME RUNNING".into()
                 } else {
@@ -253,6 +261,7 @@ impl App {
         }
 
         let conflicted: BTreeSet<&String> = conflicts.values().flatten().collect();
+        let problems = depends::problems(p, &self.mods);
         let query = self.search.trim().to_lowercase();
         let filtering = !query.is_empty();
         let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -318,6 +327,10 @@ impl App {
                     if let Some(feed) = self.mod_updates.get(id) {
                         bits.push(format!("v{} available", feed.version));
                     }
+                    if !m.manifest.depends.is_empty() {
+                        let needs: Vec<String> = m.manifest.depends.iter().map(|d| depends::name(&self.mods, &d.id)).collect();
+                        bits.push(format!("needs {}", needs.join(", ")));
+                    }
                     let s = ui.painter().layout_no_wrap(bits.join("  ·  "), egui::FontId::proportional(13.0), MUTED);
                     ui.painter().galley(pos2(x, rect.center().y + 3.0), s, MUTED);
                 }
@@ -356,6 +369,15 @@ impl App {
                     let g = r.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), TEXT);
                     r.painter().galley(w.center() - g.size() / 2.0, g, TEXT);
                     wr.on_hover_text(super::library::update_changes_text(files));
+                }
+                let mine: Vec<String> = problems.iter().filter(|x| x.by == *id).map(|x| depends::describe(x, &self.mods)).collect();
+                if on && !mine.is_empty() {
+                    r.add_space(10.0);
+                    let (w, wr) = r.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    r.painter().circle_filled(w.center(), 11.0, DANGER);
+                    let g = r.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), TEXT);
+                    r.painter().galley(w.center() - g.size() / 2.0, g, TEXT);
+                    wr.on_hover_text(format!("{}.\nPLAY installs or switches on what it can.", mine.join(".\n")));
                 }
                 if on && conflicted.contains(id) {
                     r.add_space(10.0);
@@ -396,11 +418,25 @@ impl App {
                 self.edit_profile(&name, |p| p.reorder(from, to));
             }
         }
+        // switching off / removing a mod that switched-on mods need: ask
+        if let Some((id, Action::Remove | Action::Toggle(false))) = &action {
+            let by = depends::needed_by(p, &self.mods, id);
+            if !by.is_empty() && p.is_enabled(id) {
+                let remove = matches!(action, Some((_, Action::Remove)));
+                self.dialog = Some(super::Dialog::NeededBy { profile: name.clone(), id: id.clone(), by, remove });
+                action = None;
+            }
+        }
         match action {
             Some((id, Action::Remove)) => self.edit_profile(&name, |p| {
                 p.remove(&id);
             }),
-            Some((id, Action::Toggle(on))) => self.edit_profile(&name, |p| p.set_enabled(&id, on)),
+            Some((id, Action::Toggle(on))) => {
+                self.edit_profile(&name, |p| p.set_enabled(&id, on));
+                if on {
+                    self.meet_needs(&name, true);
+                }
+            }
             Some((id, Action::Update)) => self.update_mod(&id),
             Some((id, Action::Settings)) => {
                 self.tab = Tab::Settings;

@@ -25,6 +25,9 @@ pub struct Manifest {
     /// Settings the user can change per profile (see `settings`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<crate::settings::Setting>,
+    /// Mods this one needs (see `depends`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<crate::depends::Dependency>,
 }
 
 #[derive(Debug, Clone)]
