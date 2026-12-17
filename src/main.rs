@@ -11,6 +11,7 @@
 
 mod baseline;
 mod cli;
+mod depends;
 mod dirs;
 mod dll;
 mod game;
@@ -24,6 +25,7 @@ mod mods;
 mod patch;
 mod profile;
 mod remote;
+mod settings;
 #[cfg(test)]
 mod testdir;
 mod ui;

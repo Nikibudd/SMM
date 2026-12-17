@@ -2,7 +2,7 @@
 
 use super::skin::*;
 use super::{ago, App, Dialog, Page, Tab};
-use crate::instance;
+use crate::{depends, instance};
 use crate::profile::{self, Profile};
 use eframe::egui::{
     self, pos2, vec2, Align, CornerRadius, CursorIcon, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -88,7 +88,13 @@ impl App {
         let bar = Rect::from_min_max(pos2(rect.left() + 16.0, rect.bottom() - 60.0), pos2(rect.right() - 16.0, rect.bottom() - 14.0));
         let mut b = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
         let launching = self.task.as_ref().is_some_and(|(n, _)| n == name);
-        let label = if launching { self.progress.clone() } else { "PLAY".into() };
+        let label = if launching {
+            self.progress.clone()
+        } else if self.launch_after.as_deref() == Some(name) {
+            "INSTALLING MODS...".into()
+        } else {
+            "PLAY".into()
+        };
         if gold_button(&mut b, &self.skin, &label, vec2(bar.width() - 44.0, bar.height()), self.can_launch()).clicked() {
             self.launch(ctx, name);
         }
@@ -192,6 +198,8 @@ impl App {
                 let launching = self.task.as_ref().is_some_and(|(n, _)| n == name);
                 let label = if launching {
                     self.progress.clone()
+                } else if self.launch_after.as_deref() == Some(name) {
+                    "INSTALLING MODS...".into()
                 } else if self.game_running {
                     "GAME RUNNING".into()
                 } else {
@@ -253,6 +261,7 @@ impl App {
         }
 
         let conflicted: BTreeSet<&String> = conflicts.values().flatten().collect();
+        let problems = depends::problems(p, &self.mods);
         let query = self.search.trim().to_lowercase();
         let filtering = !query.is_empty();
         let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -318,15 +327,25 @@ impl App {
                     if let Some(feed) = self.mod_updates.get(id) {
                         bits.push(format!("v{} available", feed.version));
                     }
+                    if !m.manifest.depends.is_empty() {
+                        let needs: Vec<String> = m.manifest.depends.iter().map(|d| depends::name(&self.mods, &d.id)).collect();
+                        bits.push(format!("needs {}", needs.join(", ")));
+                    }
                     let s = ui.painter().layout_no_wrap(bits.join("  ·  "), egui::FontId::proportional(13.0), MUTED);
                     ui.painter().galley(pos2(x, rect.center().y + 3.0), s, MUTED);
                 }
 
                 // Right side: conflict marker, update, switch, remove.
-                let right = Rect::from_min_max(pos2(rect.right() - 290.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+                let right = Rect::from_min_max(pos2(rect.right() - 330.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
                 let mut r = ui.new_child(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
                 if icon_button(&mut r, Glyph::Close, "Remove from this profile").clicked() {
                     action = Some((id.clone(), Action::Remove));
+                }
+                if m.as_ref().is_some_and(|m| !m.manifest.settings.is_empty()) {
+                    r.add_space(4.0);
+                    if icon_button(&mut r, Glyph::Gear, "Settings").clicked() {
+                        action = Some((id.clone(), Action::Settings));
+                    }
                 }
                 r.add_space(8.0);
                 if m.is_some() && switch(&mut r, on).on_hover_text(if on { "Switch off" } else { "Switch on" }).clicked() {
@@ -350,6 +369,15 @@ impl App {
                     let g = r.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), TEXT);
                     r.painter().galley(w.center() - g.size() / 2.0, g, TEXT);
                     wr.on_hover_text(super::library::update_changes_text(files));
+                }
+                let mine: Vec<String> = problems.iter().filter(|x| x.by == *id).map(|x| depends::describe(x, &self.mods)).collect();
+                if on && !mine.is_empty() {
+                    r.add_space(10.0);
+                    let (w, wr) = r.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    r.painter().circle_filled(w.center(), 11.0, DANGER);
+                    let g = r.painter().layout_no_wrap("!".into(), egui::FontId::proportional(14.0), TEXT);
+                    r.painter().galley(w.center() - g.size() / 2.0, g, TEXT);
+                    wr.on_hover_text(format!("{}.\nPLAY installs or switches on what it can.", mine.join(".\n")));
                 }
                 if on && conflicted.contains(id) {
                     r.add_space(10.0);
@@ -390,12 +418,33 @@ impl App {
                 self.edit_profile(&name, |p| p.reorder(from, to));
             }
         }
+        // switching off / removing a mod that switched-on mods need: ask
+        if let Some((id, Action::Remove | Action::Toggle(false))) = &action {
+            let by = depends::needed_by(p, &self.mods, id);
+            if !by.is_empty() && p.is_enabled(id) {
+                let remove = matches!(action, Some((_, Action::Remove)));
+                self.dialog = Some(super::Dialog::NeededBy { profile: name.clone(), id: id.clone(), by, remove });
+                action = None;
+            }
+        }
         match action {
             Some((id, Action::Remove)) => self.edit_profile(&name, |p| {
                 p.remove(&id);
             }),
-            Some((id, Action::Toggle(on))) => self.edit_profile(&name, |p| p.set_enabled(&id, on)),
+            Some((id, Action::Toggle(on))) => {
+                self.edit_profile(&name, |p| p.set_enabled(&id, on));
+                if on {
+                    self.meet_needs(&name, true);
+                }
+            }
             Some((id, Action::Update)) => self.update_mod(&id),
+            Some((id, Action::Settings)) => {
+                self.tab = Tab::Settings;
+                self.rename = name.clone();
+                self.settings_search.clear();
+                self.settings_open.insert(id.clone());
+                self.settings_scroll = Some(id);
+            }
             None => {}
         }
         if !p.mods.is_empty() {
@@ -404,6 +453,14 @@ impl App {
     }
 
     fn profile_settings(&mut self, ui: &mut Ui, p: &Profile) {
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.mod_settings_section(ui, p);
+            self.profile_own_settings(ui, p);
+            ui.add_space(12.0);
+        });
+    }
+
+    fn profile_own_settings(&mut self, ui: &mut Ui, p: &Profile) {
         let name = p.name.clone();
         section(ui, "NAME");
         ui.horizontal(|ui| {
@@ -468,6 +525,7 @@ enum Action {
     Remove,
     Toggle(bool),
     Update,
+    Settings,
 }
 
 /// A plain text link.
@@ -479,7 +537,7 @@ pub(super) fn link(ui: &mut Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(18.0);
     ui.label(spaced(title, 14.0, 2.0, ACCENT));
     ui.add_space(6.0);

@@ -41,7 +41,11 @@ Early development. Proof of concept findings:
 
 ## Game updates
 
-After a game update SMM rebuilds every profile's game copy. A mod that
+After a game update SMM rebuilds every profile's game copy (the window
+notices the new build while it's open). Files that mods saved in the copy
+while playing, like a map mod's images, are kept: everything that is neither
+a game file nor a mod file waits in `instances\.kept-<profile>` during the
+rebuild (also after REBUILD, until the next build). A mod that
 replaces whole game files (a `.lua`, a layout) still ships them as they were
 when it was made, so it would silently undo the update's changes there. SMM
 remembers what each game file a mod replaces looked like (`mods\<id>\base.json`,
@@ -77,6 +81,40 @@ first.
 
 `smm bake <mod folder>` writes a mod's patched files (applied to the
 installed game) to `<mod folder>\standalone\`, for a download without SMM.
+
+## Mod settings
+
+A mod can declare settings in `mod.json` (`"settings": [...]`: `toggle`,
+`number` with `min` / `max` / `step`, `choice` with `options`, `text`;
+`advanced` ones sit under a collapsed "Advanced settings", `section` adds a
+heading). In a profile, the gear on the mod's row opens its settings page.
+Values are stored per profile (only what differs from the defaults), and
+when SMM builds the profile it writes all of them to
+`Survival\SmmSettings\<id>.json` in the game copy, where the mod reads them
+with `sm.json.open( "$SURVIVAL_DATA/SmmSettings/<id>.json" )`. Changes
+apply at the next game start. `smm settings <profile> <mod> [key=value...]`
+does the same from the command line, and `smm bake` puts the defaults into
+the mod's download without SMM.
+
+## Mods that need other mods
+
+A mod lists the mods it needs in `mod.json`:
+
+```json
+"depends": [{ "id": "smm-ui", "version": "0.1.0", "url": "https://nikibudd-sm-mods.pages.dev/smm-ui/smm.json" }]
+```
+
+`version` is the oldest version that works and `url` the needed mod's feed;
+both are optional. Switching the mod on in a profile (or adding it) also
+switches on what it needs, placed before it in the load order; a needed mod
+that isn't in the library, or is older than `version`, is installed or
+updated from its feed (also when the mod itself is installed from a link).
+PLAY waits for those downloads. Switching off or removing a mod that others
+need asks to switch those off too. A need that still isn't met stops the
+build with a message naming it. The profile's mod list shows what each mod
+needs (a red mark when something's missing), the library shows it per mod;
+`smm enable` / `smm build` do the same, and `smm mods` lists the needs.
+SMM versions before 0.8 ignore the field.
 
 ## DLL mods
 
@@ -160,6 +198,27 @@ cargo build --release
 
 CI builds with MSVC. Locally the GNU toolchain works too:
 `cargo +stable-x86_64-pc-windows-gnu build --release` with MinGW on `PATH`.
+
+**Dev builds** (#58): every build that isn't made by the release workflow
+keeps its data in `%LOCALAPPDATA%\SMM-dev` instead of `%LOCALAPPDATA%\SMM`
+and never updates itself, so developing SMM never changes the installed
+one. Its first start copies the installed SMM's library and profiles and
+links its game Cache copy (no 5 GB copy). It says DEV in the sidebar and
+"(dev)" in the title. With [Task](https://taskfile.dev) (`scoop install task`):
+
+| Command | What |
+|---|---|
+| `task dev` | build the dev SMM (`target\smm-dev.exe`) and start it |
+| `task build` | build it without starting |
+| `task test` | run the tests |
+| `task cli -- <args>` | its command line, e.g. `task cli -- profiles` |
+| `task reset-dev` | delete `SMM-dev` (asks first); the next start copies the library and profiles again |
+
+`smm-dev.exe` doesn't block the next build while it runs. Without Task:
+`powershell -File tools\dev.ps1 [-Test] [-Run]`. Don't delete `SMM-dev`
+with `Remove-Item -Recurse`: its `cache` is a junction to the installed
+SMM's cache (`task reset-dev` removes only the link).
+`SMM_HOME` still picks any data folder.
 
 ## Releases
 

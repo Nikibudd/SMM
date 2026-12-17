@@ -19,6 +19,10 @@ pub struct Profile {
     /// When the game was last started with this profile (Unix seconds).
     #[serde(default)]
     pub last_played: Option<u64>,
+    /// Mod settings changed in this profile: mod id -> key -> value (the
+    /// rest use the mod's defaults, see `settings`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 pub fn check_name(name: &str) -> Result<()> {
@@ -97,6 +101,24 @@ impl Profile {
     }
 
     /// Switches a mod in the profile on or off.
+    /// Stores a mod setting; a value equal to the default is dropped, so the
+    /// profile only holds what was changed.
+    pub fn set_setting(&mut self, id: &str, key: &str, value: serde_json::Value, default: &serde_json::Value) {
+        let map = self.settings.entry(id.to_owned()).or_default();
+        if &value == default {
+            map.remove(key);
+        } else {
+            map.insert(key.to_owned(), value);
+        }
+        if map.is_empty() {
+            self.settings.remove(id);
+        }
+    }
+
+    pub fn reset_settings(&mut self, id: &str) {
+        self.settings.remove(id);
+    }
+
     pub fn set_enabled(&mut self, id: &str, on: bool) {
         self.disabled.retain(|d| d != id);
         if !on && self.contains(id) {
@@ -168,6 +190,10 @@ pub fn rename(dirs: &Dirs, old: &str, new: &str) -> Result<()> {
     if from.exists() {
         std::fs::rename(&from, &to).with_context(|| format!("Couldn't rename {}", from.display()))?;
     }
+    let (from, to) = (crate::instance::kept_dir(dirs, old), crate::instance::kept_dir(dirs, new));
+    if from.exists() {
+        std::fs::rename(&from, &to).with_context(|| format!("Couldn't rename {}", from.display()))?;
+    }
     std::fs::remove_file(path(&dirs.profiles(), old))?;
     p.save(&dirs.profiles())
 }
@@ -199,6 +225,11 @@ pub fn delete(dirs: &Dirs, name: &str) -> Result<()> {
         let trash = dirs.instances().join(format!("{DELETING}{nanos}"));
         std::fs::rename(&inst, &trash)
             .with_context(|| format!("Couldn't delete the game copy of \"{name}\" (is the game running from it?)"))?;
+    }
+    let kept = crate::instance::kept_dir(dirs, name);
+    if kept.exists() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::fs::rename(&kept, dirs.instances().join(format!("{DELETING}kept-{nanos}")))?;
     }
     let file = path(&dirs.profiles(), name);
     if file.exists() {

@@ -327,6 +327,7 @@ pub fn tab(ui: &mut Ui, text: &str, active: bool) -> Response {
 pub enum Glyph {
     Close,
     Dots,
+    Gear,
 }
 
 /// A small square icon button.
@@ -348,6 +349,14 @@ pub fn icon_button(ui: &mut Ui, glyph: Glyph, tip: &str) -> Response {
             for dx in [-7.0, 0.0, 7.0] {
                 ui.painter().circle_filled(c + vec2(dx, 0.0), 2.2, color);
             }
+        }
+        Glyph::Gear => {
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                ui.painter().line_segment([c + d * 5.0, c + d * 9.0], Stroke::new(3.0, color));
+            }
+            ui.painter().circle_stroke(c, 5.5, Stroke::new(2.5, color));
         }
     }
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)

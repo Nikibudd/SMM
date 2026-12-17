@@ -22,6 +22,12 @@ pub struct Manifest {
     /// `images`): `[{ "count": 2, "width": 4608, "height": 3584 }]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_slots: Vec<crate::images::SlotSpec>,
+    /// Settings the user can change per profile (see `settings`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<crate::settings::Setting>,
+    /// Mods this one needs (see `depends`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<crate::depends::Dependency>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +57,7 @@ impl Mod {
         if manifest.id.is_empty() || manifest.id.contains(['/', '\\']) {
             bail!("{}: invalid mod id {:?}", path.display(), manifest.id);
         }
+        crate::settings::validate(&manifest.id, &manifest.settings)?;
         let mut m = Mod { manifest, dir: dir.to_path_buf(), native: Vec::new() };
         m.native = m.files().unwrap_or_default().into_iter().filter(|f| is_native(f)).collect();
         Ok(m)

@@ -9,7 +9,8 @@
 //! smm update [<mod>]               update mods installed from a feed
 //! smm profiles                     profiles and their mods
 //! smm new <profile>                create an empty profile
-//! smm enable <profile> <mod>...    add mods / switch them on
+//! smm enable <profile> <mod>...    add mods / switch them on (and what they
+//!                                  need: installed from its feed if missing)
 //! smm disable <profile> <mod>...   switch mods off (they stay in the profile)
 //! smm build <profile>              build or update the profile's instance
 //! smm launch <profile>             build it and start Scrap Mechanic from it
@@ -34,6 +35,7 @@ const USAGE: &str = "Usage:
   smm disable <profile> <mod>...
   smm build <profile>
   smm launch <profile>
+  smm settings <profile> <mod> [key=value... | reset]
   smm bake <mod folder>   (patches applied to the game's files, into <mod folder>\\standalone)";
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -81,9 +83,14 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("No mods in {}", dirs.mods().display());
             }
             let game = game::find().ok();
+            let all = mods.clone();
             for m in mods {
                 let files = m.files()?.len();
                 println!("{:<24} {} {} ({files} files)", m.id(), m.manifest.name, m.manifest.version);
+                if !m.manifest.depends.is_empty() {
+                    let needs: Vec<String> = m.manifest.depends.iter().map(|d| crate::depends::label(d, &all)).collect();
+                    println!("{:<24} needs {}", "", needs.join(", "));
+                }
                 if let Some(game) = &game {
                     print_update_changes(game, &m);
                 }
@@ -124,14 +131,18 @@ pub fn run(args: &[String]) -> Result<()> {
                     println!("{id} wasn't enabled");
                 }
             }
+            if cmd == "enable" {
+                meet_needs(&dirs, &mut p)?;
+            }
             p.save(&dirs.profiles())?;
             println!("{name}: {}", summary(&p));
             Ok(())
         }
         (Some(cmd @ ("build" | "launch")), Some(name)) if args.len() == 2 => {
             let game = game::find()?;
-            let p = Profile::load(&dirs.profiles(), name)?;
-            let mods = mods::list(&dirs.mods())?;
+            let mut p = Profile::load(&dirs.profiles(), name)?;
+            let mods = meet_needs(&dirs, &mut p)?;
+            p.save(&dirs.profiles())?;
             if game::process_running("ScrapMechanic.exe") {
                 bail!("Scrap Mechanic is running. Close it first.");
             }
@@ -165,6 +176,34 @@ pub fn run(args: &[String]) -> Result<()> {
                 let slots = crate::images::slot_specs(mods.iter().filter(|m| p.is_enabled(m.id())));
                 crate::launch::start(&dirs, &game, name, &slots)?;
                 println!("Started Scrap Mechanic with profile {name:?}");
+            }
+            Ok(())
+        }
+        (Some("settings"), Some(name)) if args.len() >= 3 => {
+            let mut p = Profile::load(&dirs.profiles(), name)?;
+            let id = &args[2];
+            let m = mods::list(&dirs.mods())?.into_iter().find(|m| m.id() == id).ok_or_else(|| anyhow::anyhow!("No mod with the id {id:?}"))?;
+            let specs = &m.manifest.settings;
+            if specs.is_empty() {
+                bail!("{id} has no settings");
+            }
+            for arg in &args[3..] {
+                if arg == "reset" {
+                    p.reset_settings(id);
+                    continue;
+                }
+                let (key, text) = arg.split_once('=').ok_or_else(|| anyhow::anyhow!("Use key=value (or reset), not {arg:?}"))?;
+                let s = specs.iter().find(|s| s.key == key).ok_or_else(|| anyhow::anyhow!("{id} has no setting {key:?}"))?;
+                let v = crate::settings::parse_cli(s, text).ok_or_else(|| anyhow::anyhow!("{text:?} doesn't fit {key} ({:?})", s.kind))?;
+                p.set_setting(id, key, v, &s.default);
+            }
+            if args.len() > 3 {
+                p.save(&dirs.profiles())?;
+            }
+            let values = crate::settings::resolve(specs, p.settings.get(id.as_str()));
+            for s in specs {
+                let changed = p.settings.get(id.as_str()).is_some_and(|m| m.contains_key(&s.key));
+                println!("{} = {}{}", s.key, values[&s.key], if changed { "" } else { "  (default)" });
             }
             Ok(())
         }
@@ -211,6 +250,29 @@ fn print_update_changes(game: &game::Game, m: &mods::Mod) {
 }
 
 /// "a, b (off), c" or "no mods".
+/// What the profile's switched-on mods need: downloads what's missing or
+/// too old from its feed and switches it on. Returns the mods after that.
+fn meet_needs(dirs: &Dirs, p: &mut Profile) -> Result<Vec<mods::Mod>> {
+    let mut mods = mods::list(&dirs.mods())?;
+    let mut tried = std::collections::BTreeSet::new();
+    loop {
+        // switched on first: their own needs show up in the next round
+        let on = crate::depends::switch_on_needed(p, &mods);
+        for id in &on {
+            println!("Switched on {} (another mod needs it)", crate::depends::name(&mods, id));
+        }
+        let fetch: Vec<_> = crate::depends::profile_fetch(p, &mods).into_iter().filter(|f| tried.insert(f.id.clone())).collect();
+        if on.is_empty() && fetch.is_empty() {
+            return Ok(mods);
+        }
+        for f in fetch {
+            let got = crate::remote::install(dirs, &crate::remote::download(&f.url)?, true)?;
+            println!("{} {} (another mod needs it)", if f.update { "Updated" } else { "Installed" }, got.name);
+        }
+        mods = mods::list(&dirs.mods())?;
+    }
+}
+
 fn summary(p: &Profile) -> String {
     if p.mods.is_empty() {
         return "no mods".into();

@@ -77,6 +77,10 @@ jobs:
         run: cargo test --locked
 
       - name: Build
+        # A release build uses %LOCALAPPDATA%\SMM and updates itself; without
+        # a version it's a dev build like a local one (src/dirs.rs, #58).
+        env:
+          SMM_RELEASE: ${{ inputs.version != '' && '1' || '' }}
         run: cargo build --release --locked
 
       - name: Build installer

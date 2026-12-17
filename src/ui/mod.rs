@@ -8,6 +8,7 @@
 //!   profiles, delete (`library.rs`).
 
 mod library;
+mod mod_settings;
 mod profiles;
 mod skin;
 
@@ -17,7 +18,7 @@ use crate::mods::{self, Mod};
 use crate::profile::{self, Profile};
 use crate::remote;
 use crate::update::{self, Applied};
-use crate::{icon, instance};
+use crate::{depends, icon, instance};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke,
     TextureHandle, TextureOptions, Ui, UiBuilder,
@@ -36,7 +37,7 @@ const SIDEBAR_W: f32 = 220.0;
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Scrap Mechanic Mod Manager")
+            .with_title(if crate::dirs::RELEASE { "Scrap Mechanic Mod Manager" } else { "Scrap Mechanic Mod Manager (dev)" })
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
@@ -86,6 +87,8 @@ enum Dialog {
     NativeCode { download: remote::Download, name: String, files: Vec<String>, replace: bool },
     /// Pick the profiles a mod is in.
     AddToProfiles(String),
+    /// Switching off (or removing) a mod that switched-on mods need.
+    NeededBy { profile: String, id: String, by: Vec<String>, remove: bool },
     /// A newer SMM is available: update now (#9).
     Update,
     /// First start after an update: the version we came from.
@@ -121,10 +124,20 @@ pub struct App {
     /// Profile page: index in the load order of the mod being dragged.
     dragging: Option<usize>,
     rename: String,
+    /// Profile settings tab: the mod settings search, the mods whose
+    /// settings are open, the mods whose "Advanced settings" are open, and a
+    /// mod to scroll to once (the gear on its row).
+    settings_search: String,
+    settings_open: std::collections::BTreeSet<String>,
+    advanced_open: std::collections::BTreeSet<String>,
+    settings_scroll: Option<String>,
     dialog: Option<Dialog>,
     /// The profile being launched, and the launch's messages.
     task: Option<(String, Receiver<Task>)>,
     progress: String,
+    /// PLAY was pressed but mods it needs are downloading first: launch
+    /// this profile once they're in (`poll`).
+    launch_after: Option<String>,
     toast: Option<Toast>,
     steam_running: bool,
     game_running: bool,
@@ -198,9 +211,14 @@ impl App {
             search: String::new(),
             dragging: None,
             rename: String::new(),
+            settings_search: String::new(),
+            settings_open: Default::default(),
+            advanced_open: Default::default(),
+            settings_scroll: None,
             dialog: None,
             task: None,
             progress: String::new(),
+            launch_after: None,
             toast: None,
             steam_running: false,
             game_running: false,
@@ -294,6 +312,9 @@ impl App {
         self.page = Page::Profile(name.to_owned());
         self.tab = Tab::Content;
         self.search.clear();
+        self.settings_search.clear();
+        self.settings_open.clear();
+        self.advanced_open.clear();
         self.rename = name.to_owned();
         self.save_settings();
     }
@@ -347,10 +368,49 @@ impl App {
     }
 
     fn can_launch(&self) -> bool {
-        self.game.is_ok() && !self.busy() && !self.game_running
+        self.game.is_ok() && !self.busy() && !self.game_running && self.launch_after.is_none()
     }
 
+    /// Mods the profile's switched-on mods need: switches on the installed
+    /// ones and downloads the missing or too old ones. Returns whether
+    /// downloads were started.
+    fn meet_needs(&mut self, name: &str, fetch: bool) -> bool {
+        let mods = self.mods.clone();
+        let mut on = Vec::new();
+        if self.profile(name).is_some_and(|p| !depends::problems(p, &mods).is_empty()) {
+            self.edit_profile(name, |p| on = depends::switch_on_needed(p, &mods));
+        }
+        let fetch = if fetch { self.profile(name).map(|p| depends::profile_fetch(p, &mods)).unwrap_or_default() } else { Vec::new() };
+        for f in &fetch {
+            self.download_mod(f.url.clone(), f.update.then(|| f.id.clone()));
+        }
+        let names = |ids: Vec<&String>| ids.iter().map(|id| depends::name(&mods, id)).collect::<Vec<_>>().join(", ");
+        let mut msg = Vec::new();
+        if !on.is_empty() {
+            msg.push(format!("Switched on {}", names(on.iter().collect())));
+        }
+        if !fetch.is_empty() {
+            msg.push(format!("Installing {}", names(fetch.iter().map(|f| &f.id).collect())));
+        }
+        if !msg.is_empty() {
+            self.toast(format!("{}: other mods in \"{name}\" need {}", msg.join(". "), if on.len() + fetch.len() == 1 { "it" } else { "them" }), false);
+        }
+        !fetch.is_empty()
+    }
+
+    /// PLAY: first what the mods need, then `launch_now`.
     fn launch(&mut self, ctx: &egui::Context, name: &str) {
+        if self.meet_needs(name, true) {
+            self.launch_after = Some(name.to_owned());
+            return;
+        }
+        self.launch_now(ctx, name);
+    }
+
+    fn launch_now(&mut self, ctx: &egui::Context, name: &str) {
+        // mods that were just downloaded for it
+        self.meet_needs(name, false);
+        self.refresh_game();
         let Ok(game) = self.game.clone() else { return };
         let Some(profile) = self.profile(name).cloned() else { return };
         let (tx, rx) = mpsc::channel();
@@ -434,6 +494,14 @@ impl App {
             let (url, update_of) = self.mod_queue.remove(0);
             self.start_mod_download(url, update_of);
         }
+        // PLAY waited for needed mods: they're in (or failed: then the
+        // build says what's missing).
+        if self.mod_download.is_none() && self.dialog.is_none() && self.mod_queue.is_empty() {
+            if let Some(name) = self.launch_after.take() {
+                let ctx = self.repaint.clone();
+                self.launch_now(&ctx, &name);
+            }
+        }
         if let Some(rx) = &self.mod_updates_rx {
             if let Ok(results) = rx.try_recv() {
                 self.mod_updates_rx = None;
@@ -458,6 +526,25 @@ impl App {
             self.steam_running = game::process_running("steam.exe");
             self.game_running = game::process_running("ScrapMechanic.exe");
             self.last_poll = Instant::now();
+            if !self.busy() {
+                self.refresh_game();
+            }
+        }
+    }
+
+    /// Finds the game again: Steam may have updated it (a new build id)
+    /// since SMM started (#64).
+    fn refresh_game(&mut self) {
+        let found = game::find().map_err(|e| format!("{e:#}"));
+        let changed = match (&found, &self.game) {
+            (Ok(a), Ok(b)) => a.build_id != b.build_id || a.dir != b.dir,
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => true,
+            (Err(_), Err(_)) => false,
+        };
+        if changed {
+            self.game = found;
+            // the game files mods replace may have changed (`baseline`)
+            self.reload();
         }
     }
 
@@ -584,7 +671,19 @@ impl App {
             Ok(got) => {
                 self.mod_updates.remove(&got.id);
                 self.reload();
-                let from = if d.feed.is_some() { ": SMM will offer its updates" } else { "" };
+                // what it needs and isn't installed (or is too old)
+                let fetch = self.mod_by_id(&got.id).map(|m| depends::to_fetch(&m.manifest.depends, &self.mods)).unwrap_or_default();
+                for f in &fetch {
+                    self.download_mod(f.url.clone(), f.update.then(|| f.id.clone()));
+                }
+                let from = if !fetch.is_empty() {
+                    let names: Vec<String> = fetch.iter().map(|f| depends::name(&self.mods, &f.id)).collect();
+                    format!(", installing {} too: it needs {}", names.join(", "), if names.len() == 1 { "it" } else { "them" })
+                } else if d.feed.is_some() {
+                    ": SMM will offer its updates".to_owned()
+                } else {
+                    String::new()
+                };
                 self.toast(format!("{} {}{from}", if got.replaced { "Updated" } else { "Installed" }, got.name), false);
                 self.selected_mod = Some(got.id);
             }
@@ -659,7 +758,15 @@ impl App {
             }
             ui.add_space(4.0);
             ui.vertical(|ui| {
-                ui.label(spaced("SMM", 22.0, 4.0, TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(spaced("SMM", 22.0, 4.0, TEXT));
+                    if !crate::dirs::RELEASE {
+                        ui.label(spaced("DEV", 13.0, 2.0, ACCENT)).on_hover_text(format!(
+                            "A development build: its own data in {}, never updates itself. Your installed SMM isn't touched.",
+                            self.dirs.root.display()
+                        ));
+                    }
+                });
                 ui.label(RichText::new("Scrap Mechanic Mod Manager").color(MUTED).size(11.0));
             });
         });
@@ -681,7 +788,11 @@ impl App {
         let bottom = ui.max_rect();
         let status = Rect::from_min_max(pos2(bottom.left(), bottom.bottom() - 200.0), bottom.max);
         let mut s = ui.new_child(UiBuilder::new().max_rect(status).layout(egui::Layout::bottom_up(Align::Min)));
-        s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        if crate::dirs::RELEASE {
+            s.label(RichText::new(format!("SMM {}", env!("CARGO_PKG_VERSION"))).color(DIM).size(11.0));
+        } else {
+            s.label(RichText::new(format!("Dev build · data in {}", self.dirs.root.display())).color(DIM).size(11.0));
+        }
         self.update_line(&mut s);
         if !self.skin.game_fonts {
             s.label(RichText::new("Game fonts not found: plain look").color(DIM).size(11.0));
@@ -752,6 +863,7 @@ impl App {
             _ if !status.last_checked.is_some_and(|t| t >= asked) => return,
             update::State::Available(m) => format!("SMM {} is available.", m.version),
             update::State::Failed { .. } => "Couldn't check for an SMM update.".to_owned(),
+            _ if !crate::dirs::RELEASE => "Dev build: SMM itself isn't updated.".to_owned(),
             _ => "SMM is up to date.".to_owned(),
         };
         if self.mod_updates_rx.is_some() {
@@ -870,7 +982,7 @@ impl App {
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new(format!(
-                                "The game copy of \"{name}\" is deleted and built again on the next launch. Use this if the game misbehaves with this profile."
+                                "The game copy of \"{name}\" is deleted and built again on the next launch. What mods saved in it (like map images) is kept. Use this if the game misbehaves with this profile."
                             ))
                             .color(MUTED)
                             .size(14.0),
@@ -878,7 +990,11 @@ impl App {
                         ui.add_space(18.0);
                         let (ok, cancel) = dialog_buttons(ui, &self.skin, "REBUILD", false);
                         if ok || enter {
-                            match instance::remove_tree(&self.dirs.instance(name)) {
+                            let removed = match &self.game {
+                                Ok(game) => instance::remove_keeping_saves(game, &self.dirs, name),
+                                Err(_) => instance::remove_tree(&self.dirs.instance(name)),
+                            };
+                            match removed {
                                 Ok(()) => self.toast("Game copy removed; it's rebuilt on the next launch", false),
                                 Err(e) => self.toast(format!("{e:#}"), true),
                             }
@@ -1094,6 +1210,40 @@ impl App {
                             keep = false;
                         }
                     }
+                    Dialog::NeededBy { profile, id, by, remove } => {
+                        let names: Vec<String> = by.iter().map(|b| depends::name(&self.mods, b)).collect();
+                        let this = depends::name(&self.mods, id);
+                        ui.label(spaced("NEEDED BY OTHER MODS", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let (verb, them) = if names.len() == 1 { ("needs", "it") } else { ("need", "them") };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {verb} {this}. {} {this} and switch {them} off too?",
+                                names.join(", "),
+                                if *remove { "Remove" } else { "Switch off" }
+                            ))
+                            .color(MUTED)
+                            .size(14.0),
+                        );
+                        ui.add_space(18.0);
+                        let (ok, cancel) = dialog_buttons(ui, &self.skin, if *remove { "REMOVE" } else { "SWITCH OFF" }, true);
+                        if ok || enter {
+                            let (id, by, remove) = (id.clone(), by.clone(), *remove);
+                            self.edit_profile(profile, |p| {
+                                for b in &by {
+                                    p.set_enabled(b, false);
+                                }
+                                if remove {
+                                    p.remove(&id);
+                                } else {
+                                    p.set_enabled(&id, false);
+                                }
+                            });
+                            keep = false;
+                        } else if cancel || esc {
+                            keep = false;
+                        }
+                    }
                     Dialog::AddToProfiles(id) => {
                         let name = self.mod_by_id(id).map(|m| m.manifest.name.clone()).unwrap_or_else(|| id.clone());
                         ui.label(spaced("ADD TO PROFILES", 20.0, 2.0, TEXT));
@@ -1119,6 +1269,9 @@ impl App {
                                         prof.add(&id);
                                     }
                                 });
+                                if !inside {
+                                    self.meet_needs(&p, true);
+                                }
                             }
                             ui.add_space(4.0);
                         }
