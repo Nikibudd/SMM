@@ -63,6 +63,8 @@ pub struct Plan {
     pub conflicts: BTreeMap<PathBuf, Vec<String>>,
     /// Patched files -> (mod id, patch file) in load order (see `patch`).
     pub patches: BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
+    /// Files SMM writes itself -> (mod id, contents): mod settings.
+    pub generated: BTreeMap<PathBuf, (String, String)>,
 }
 
 pub fn plan(profile: &Profile, mods: &[Mod]) -> Result<Plan> {
@@ -81,6 +83,10 @@ pub fn plan(profile: &Profile, mods: &[Mod]) -> Result<Plan> {
         for (target, rel) in m.patches()? {
             plan.patches.entry(target).or_default().push((id.clone(), m.patches_dir().join(rel)));
         }
+        if !m.manifest.settings.is_empty() {
+            let values = crate::settings::resolve(&m.manifest.settings, profile.settings.get(id));
+            plan.generated.insert(crate::settings::file(id), (id.clone(), crate::settings::render(&values)));
+        }
     }
     Ok(plan)
 }
@@ -98,7 +104,11 @@ pub fn bake(game: &Game, m: &Mod) -> Result<Vec<PathBuf>> {
     for (target, rel) in m.patches()? {
         plan.patches.entry(target).or_default().push((m.id().to_string(), m.patches_dir().join(rel)));
     }
-    let patched = apply_patches(game, &plan)?;
+    let mut patched = apply_patches(game, &plan)?;
+    if !m.manifest.settings.is_empty() {
+        let values = crate::settings::resolve(&m.manifest.settings, None);
+        patched.insert(crate::settings::file(m.id()), (m.id().to_string(), crate::settings::render(&values)));
+    }
     let out = m.dir.join("standalone");
     Guard::new(game).check(&std::path::absolute(&out)?)?;
     remove_tree(&out)?;
@@ -228,7 +238,10 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
     let mut overrides: BTreeMap<PathBuf, String> =
         plan.files.iter().map(|(rel, (id, _))| (rel.clone(), id.clone())).collect();
     overrides.extend(patched.iter().map(|(rel, (ids, _))| (rel.clone(), ids.clone())));
-    let fingerprint = fingerprint(&plan)?;
+    overrides.extend(plan.generated.iter().map(|(rel, (id, _))| (rel.clone(), id.clone())));
+    let mut fingerprint = fingerprint(&plan)?;
+    // Settings files: their contents (they have no source file to stat).
+    fingerprint.extend(plan.generated.iter().map(|(rel, (id, text))| format!("{}|{id}|settings|{:016x}", rel.display(), fnv(text))));
     let old_fingerprint = old.as_ref().map(|s| s.fingerprint.clone());
 
     match old {
@@ -261,7 +274,7 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
             Ok(())
         })?;
     }
-    for (rel, (_, text)) in &patched {
+    for (rel, (_, text)) in patched.iter().chain(&plan.generated) {
         replace_with(&inst.join(rel), &guard, |p| {
             std::fs::write(p, text).with_context(|| format!("Couldn't write {}", p.display()))
         })?;
@@ -294,6 +307,11 @@ fn fingerprint(plan: &Plan) -> Result<Vec<String>> {
             Ok(format!("{}|{id}|{}|{mtime}", rel.display(), meta.len()))
         })
         .collect()
+}
+
+/// FNV-1a: a stable hash for the fingerprint.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Makes the instance's `core_data.cbo` match its files: the vanilla one
@@ -772,6 +790,47 @@ mod tests {
         t.write(r"game\Survival\Scripts\game\SurvivalGame.lua", "local b = 1\n");
         let err = build(&game, &dirs, &profile(&["second"]), &mods).unwrap_err().to_string();
         assert!(err.contains("game update"), "{err}");
+    }
+
+    #[test]
+    fn writes_mod_settings_per_profile() {
+        let t = TestDir::new("settings");
+        let (game, dirs) = setup(&t);
+        t.write(
+            r"smm\mods\cmds\mod.json",
+            r#"{"id":"cmds","name":"Cmds","settings":[
+                {"key":"cheats","type":"toggle","default":false},
+                {"key":"radius","type":"number","default":50,"min":10,"max":200}]}"#,
+        );
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        let file = r"smm\instances\test\Survival\SmmSettings\cmds.json";
+        let read = |t: &TestDir| serde_json::from_str::<serde_json::Value>(&t.read(file)).unwrap();
+
+        let mut p = profile(&["cmds"]);
+        build(&game, &dirs, &p, &mods).unwrap();
+        assert_eq!(read(&t), serde_json::json!({ "cheats": false, "radius": 50 }));
+
+        // A changed setting: the file and the bundle follow.
+        let bundle = dirs.instance("test").join(r"Cache\Bundle\core_data.cbo");
+        std::fs::write(&bundle, "built by the game").unwrap();
+        p.set_setting("cmds", "cheats", serde_json::json!(true), &serde_json::json!(false));
+        assert!(build(&game, &dirs, &p, &mods).unwrap().bundle_reset);
+        assert_eq!(read(&t), serde_json::json!({ "cheats": true, "radius": 50 }));
+        std::fs::write(&bundle, "built by the game").unwrap();
+        assert!(!build(&game, &dirs, &p, &mods).unwrap().bundle_reset, "unchanged settings keep the bundle");
+
+        // Back to the default: nothing stored; mod switched off: file gone.
+        p.set_setting("cmds", "cheats", serde_json::json!(false), &serde_json::json!(false));
+        assert!(p.settings.is_empty());
+        p.set_enabled("cmds", false);
+        build(&game, &dirs, &p, &mods).unwrap();
+        assert!(!t.path(file).exists());
+
+        // The download without SMM gets the defaults.
+        let m = mods.iter().find(|m| m.id() == "cmds").unwrap();
+        bake(&game, m).unwrap();
+        let baked: serde_json::Value = serde_json::from_str(&t.read(r"smm\mods\cmds\standalone\Survival\SmmSettings\cmds.json")).unwrap();
+        assert_eq!(baked, serde_json::json!({ "cheats": false, "radius": 50 }));
     }
 
     #[test]

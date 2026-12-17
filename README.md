@@ -78,6 +78,20 @@ first.
 `smm bake <mod folder>` writes a mod's patched files (applied to the
 installed game) to `<mod folder>\standalone\`, for a download without SMM.
 
+## Mod settings
+
+A mod can declare settings in `mod.json` (`"settings": [...]`: `toggle`,
+`number` with `min` / `max` / `step`, `choice` with `options`, `text`;
+`advanced` ones sit under a collapsed "Advanced settings", `section` adds a
+heading). In a profile, the gear on the mod's row opens its settings page.
+Values are stored per profile (only what differs from the defaults), and
+when SMM builds the profile it writes all of them to
+`Survival\SmmSettings\<id>.json` in the game copy, where the mod reads them
+with `sm.json.open( "$SURVIVAL_DATA/SmmSettings/<id>.json" )`. Changes
+apply at the next game start. `smm settings <profile> <mod> [key=value...]`
+does the same from the command line, and `smm bake` puts the defaults into
+the mod's download without SMM.
+
 ## DLL mods
 
 Native mods (a DLL that hooks the game once it's loaded, like FastPhysics or
