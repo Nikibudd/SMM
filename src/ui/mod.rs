@@ -8,6 +8,7 @@
 //!   profiles, delete (`library.rs`).
 
 mod library;
+mod mod_settings;
 mod profiles;
 mod skin;
 
@@ -121,6 +122,13 @@ pub struct App {
     /// Profile page: index in the load order of the mod being dragged.
     dragging: Option<usize>,
     rename: String,
+    /// Profile settings tab: the mod settings search, the mods whose
+    /// settings are open, the mods whose "Advanced settings" are open, and a
+    /// mod to scroll to once (the gear on its row).
+    settings_search: String,
+    settings_open: std::collections::BTreeSet<String>,
+    advanced_open: std::collections::BTreeSet<String>,
+    settings_scroll: Option<String>,
     dialog: Option<Dialog>,
     /// The profile being launched, and the launch's messages.
     task: Option<(String, Receiver<Task>)>,
@@ -198,6 +206,10 @@ impl App {
             search: String::new(),
             dragging: None,
             rename: String::new(),
+            settings_search: String::new(),
+            settings_open: Default::default(),
+            advanced_open: Default::default(),
+            settings_scroll: None,
             dialog: None,
             task: None,
             progress: String::new(),
@@ -294,6 +306,9 @@ impl App {
         self.page = Page::Profile(name.to_owned());
         self.tab = Tab::Content;
         self.search.clear();
+        self.settings_search.clear();
+        self.settings_open.clear();
+        self.advanced_open.clear();
         self.rename = name.to_owned();
         self.save_settings();
     }

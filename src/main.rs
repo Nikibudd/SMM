@@ -24,6 +24,7 @@ mod mods;
 mod patch;
 mod profile;
 mod remote;
+mod settings;
 #[cfg(test)]
 mod testdir;
 mod ui;

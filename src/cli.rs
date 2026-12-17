@@ -34,6 +34,7 @@ const USAGE: &str = "Usage:
   smm disable <profile> <mod>...
   smm build <profile>
   smm launch <profile>
+  smm settings <profile> <mod> [key=value... | reset]
   smm bake <mod folder>   (patches applied to the game's files, into <mod folder>\\standalone)";
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -165,6 +166,34 @@ pub fn run(args: &[String]) -> Result<()> {
                 let slots = crate::images::slot_specs(mods.iter().filter(|m| p.is_enabled(m.id())));
                 crate::launch::start(&dirs, &game, name, &slots)?;
                 println!("Started Scrap Mechanic with profile {name:?}");
+            }
+            Ok(())
+        }
+        (Some("settings"), Some(name)) if args.len() >= 3 => {
+            let mut p = Profile::load(&dirs.profiles(), name)?;
+            let id = &args[2];
+            let m = mods::list(&dirs.mods())?.into_iter().find(|m| m.id() == id).ok_or_else(|| anyhow::anyhow!("No mod with the id {id:?}"))?;
+            let specs = &m.manifest.settings;
+            if specs.is_empty() {
+                bail!("{id} has no settings");
+            }
+            for arg in &args[3..] {
+                if arg == "reset" {
+                    p.reset_settings(id);
+                    continue;
+                }
+                let (key, text) = arg.split_once('=').ok_or_else(|| anyhow::anyhow!("Use key=value (or reset), not {arg:?}"))?;
+                let s = specs.iter().find(|s| s.key == key).ok_or_else(|| anyhow::anyhow!("{id} has no setting {key:?}"))?;
+                let v = crate::settings::parse_cli(s, text).ok_or_else(|| anyhow::anyhow!("{text:?} doesn't fit {key} ({:?})", s.kind))?;
+                p.set_setting(id, key, v, &s.default);
+            }
+            if args.len() > 3 {
+                p.save(&dirs.profiles())?;
+            }
+            let values = crate::settings::resolve(specs, p.settings.get(id.as_str()));
+            for s in specs {
+                let changed = p.settings.get(id.as_str()).is_some_and(|m| m.contains_key(&s.key));
+                println!("{} = {}{}", s.key, values[&s.key], if changed { "" } else { "  (default)" });
             }
             Ok(())
         }

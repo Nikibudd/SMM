@@ -323,10 +323,16 @@ impl App {
                 }
 
                 // Right side: conflict marker, update, switch, remove.
-                let right = Rect::from_min_max(pos2(rect.right() - 290.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+                let right = Rect::from_min_max(pos2(rect.right() - 330.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
                 let mut r = ui.new_child(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
                 if icon_button(&mut r, Glyph::Close, "Remove from this profile").clicked() {
                     action = Some((id.clone(), Action::Remove));
+                }
+                if m.as_ref().is_some_and(|m| !m.manifest.settings.is_empty()) {
+                    r.add_space(4.0);
+                    if icon_button(&mut r, Glyph::Gear, "Settings").clicked() {
+                        action = Some((id.clone(), Action::Settings));
+                    }
                 }
                 r.add_space(8.0);
                 if m.is_some() && switch(&mut r, on).on_hover_text(if on { "Switch off" } else { "Switch on" }).clicked() {
@@ -396,6 +402,13 @@ impl App {
             }),
             Some((id, Action::Toggle(on))) => self.edit_profile(&name, |p| p.set_enabled(&id, on)),
             Some((id, Action::Update)) => self.update_mod(&id),
+            Some((id, Action::Settings)) => {
+                self.tab = Tab::Settings;
+                self.rename = name.clone();
+                self.settings_search.clear();
+                self.settings_open.insert(id.clone());
+                self.settings_scroll = Some(id);
+            }
             None => {}
         }
         if !p.mods.is_empty() {
@@ -404,6 +417,14 @@ impl App {
     }
 
     fn profile_settings(&mut self, ui: &mut Ui, p: &Profile) {
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.mod_settings_section(ui, p);
+            self.profile_own_settings(ui, p);
+            ui.add_space(12.0);
+        });
+    }
+
+    fn profile_own_settings(&mut self, ui: &mut Ui, p: &Profile) {
         let name = p.name.clone();
         section(ui, "NAME");
         ui.horizontal(|ui| {
@@ -468,6 +489,7 @@ enum Action {
     Remove,
     Toggle(bool),
     Update,
+    Settings,
 }
 
 /// A plain text link.
@@ -479,7 +501,7 @@ pub(super) fn link(ui: &mut Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(18.0);
     ui.label(spaced(title, 14.0, 2.0, ACCENT));
     ui.add_space(6.0);

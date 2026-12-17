@@ -765,6 +765,7 @@ mod tests {
                 description: String::new(),
                 game_build: None,
                 image_slots: slots,
+                settings: Vec::new(),
             },
             dir: PathBuf::new(),
             native: Vec::new(),
