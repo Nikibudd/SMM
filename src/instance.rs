@@ -21,7 +21,7 @@ use crate::mods::Mod;
 use crate::profile::Profile;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Top-level game folders that are not hardlinked.
@@ -249,11 +249,13 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
         None => {
             report.full = true;
             if inst.exists() {
+                set_aside_saves(game, dirs, &profile.name)?;
                 remove_tree(&inst)?;
             }
             report.linked = mirror(&game.dir, &inst, &guard)?;
             make_instance_cache(&inst.join("Cache"), &dirs.cache())?;
             std::fs::create_dir_all(inst.join("Logs"))?;
+            put_back_saves(dirs, &profile.name)?;
         }
         Some(old) => {
             // Until this build finishes, every file it may touch counts as
@@ -541,6 +543,94 @@ pub fn link_dir(link: &Path, target: &Path) -> Result<()> {
     }
 }
 
+/// Where a full rebuild keeps what mods saved in a game copy (#63).
+pub fn kept_dir(dirs: &Dirs, profile: &str) -> PathBuf {
+    dirs.instances().join(format!(".kept-{profile}"))
+}
+
+/// Files that mods (or the game) wrote into the game copy while playing,
+/// like a map mod's images or a mod's saved data: not the game's own files,
+/// not the mod files SMM put there, not SMM's own. Relative paths.
+fn saved_files(game: &Game, inst: &Path) -> Result<Vec<PathBuf>> {
+    fn walk(game: &Game, inst: &Path, rel: &Path, managed: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(inst.join(rel))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let r = rel.join(&name);
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue; // junctions (the shared cache)
+            }
+            if rel.as_os_str().is_empty() && (UNLINKED.iter().any(|u| name.eq_ignore_ascii_case(u)) || name == STATE_FILE) {
+                continue;
+            }
+            if kind.is_dir() {
+                walk(game, inst, &r, managed, out)?;
+            } else if !managed.contains(&r) && r != Path::new(STEAM_APPID_FILE) && !game.dir.join(&r).exists() {
+                out.push(r);
+            }
+        }
+        Ok(())
+    }
+    let managed: BTreeSet<PathBuf> = read_state(inst).map(|s| s.overrides.into_keys().collect()).unwrap_or_default();
+    let mut out = Vec::new();
+    if inst.is_dir() {
+        walk(game, inst, Path::new(""), &managed, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Moves what mods saved in the profile's game copy (`saved_files`) to
+/// `kept_dir`, before the copy is deleted; `put_back_saves` returns it.
+fn set_aside_saves(game: &Game, dirs: &Dirs, profile: &str) -> Result<()> {
+    let inst = dirs.instance(profile);
+    let kept = kept_dir(dirs, profile);
+    for rel in saved_files(game, &inst)? {
+        let to = kept.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if to.exists() {
+            std::fs::remove_file(&to)?; // left by an interrupted build: this one is newer
+        }
+        std::fs::rename(inst.join(&rel), &to).with_context(|| format!("Couldn't keep {}", rel.display()))?;
+    }
+    Ok(())
+}
+
+/// Moves the files `set_aside_saves` kept back into the rebuilt game copy
+/// (not over a file it has now: a game or mod file of that name wins).
+fn put_back_saves(dirs: &Dirs, profile: &str) -> Result<()> {
+    fn walk(kept: &Path, inst: &Path, rel: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(kept.join(rel))? {
+            let entry = entry?;
+            let r = rel.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                walk(kept, inst, &r)?;
+            } else if !inst.join(&r).exists() {
+                if let Some(parent) = inst.join(&r).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(kept.join(&r), inst.join(&r)).with_context(|| format!("Couldn't put back {}", r.display()))?;
+            }
+        }
+        Ok(())
+    }
+    let kept = kept_dir(dirs, profile);
+    if kept.is_dir() {
+        walk(&kept, &dirs.instance(profile), Path::new(""))?;
+        remove_tree(&kept)?;
+    }
+    Ok(())
+}
+
+/// REBUILD: deletes the profile's game copy (the next build makes a new
+/// one), keeping what mods saved in it for that build.
+pub fn remove_keeping_saves(game: &Game, dirs: &Dirs, profile: &str) -> Result<()> {
+    set_aside_saves(game, dirs, profile)?;
+    remove_tree(&dirs.instance(profile))
+}
+
 /// Deletes a folder tree without following links: a junction (like an
 /// instance's `Cache`) is removed, its target is left alone.
 pub fn remove_tree(path: &Path) -> Result<()> {
@@ -680,6 +770,33 @@ mod tests {
         std::fs::write(&state, text).unwrap();
         assert!(build(&game, &dirs, &profile(&["day"]), &mods).unwrap().full);
         assert_eq!(t.read(r"smm\cache\Shaders\shaders.sbc"), "shaders", "shared cache survived the rebuild");
+    }
+
+    #[test]
+    fn a_full_rebuild_keeps_what_mods_saved() {
+        let t = TestDir::new("saves");
+        let (game, dirs) = setup(&t);
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        build(&game, &dirs, &profile(&["extra"]), &mods).unwrap();
+        t.write(r"smm\instances\test\Survival\SmmImages\map_0.png", "my map");
+        t.write(r"smm\instances\test\Survival\SmmController\limits.json", "{}");
+        t.write(r"smm\instances\test\Logs\game-1.log", "log");
+
+        // A game update: a full rebuild.
+        let game = Game { build_id: "101".into(), ..game };
+        assert!(build(&game, &dirs, &profile(&["day"]), &mods).unwrap().full);
+        assert_eq!(t.read(r"smm\instances\test\Survival\SmmImages\map_0.png"), "my map");
+        assert_eq!(t.read(r"smm\instances\test\Survival\SmmController\limits.json"), "{}");
+        assert!(!dirs.instance("test").join(r"Survival\Scripts\new.lua").exists(), "a mod file isn't kept");
+        assert!(!kept_dir(&dirs, "test").exists());
+
+        // REBUILD: kept until the next build.
+        remove_keeping_saves(&game, &dirs, "test").unwrap();
+        assert!(!dirs.instance("test").exists());
+        assert_eq!(t.read(r"smm\instances\.kept-test\Survival\SmmImages\map_0.png"), "my map");
+        build(&game, &dirs, &profile(&["day"]), &mods).unwrap();
+        assert_eq!(t.read(r"smm\instances\test\Survival\SmmImages\map_0.png"), "my map");
+        assert_eq!(t.read(r"game\Data\Scripts\MenuGame.lua"), "vanilla menu", "original untouched");
     }
 
     #[test]
