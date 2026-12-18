@@ -15,6 +15,7 @@ mod depends;
 mod dirs;
 mod dll;
 mod game;
+mod guard;
 mod http;
 mod icon;
 mod images;

@@ -167,6 +167,8 @@ pub struct Report {
     /// Files changed by patches.
     pub patched: usize,
     pub cache_copied: usize,
+    /// Game files copied instead of linked (see `guard`).
+    pub copied: usize,
     /// Whether the instance's raw bundle was reset, so the next start reads
     /// all scripts and text from the files (slower once).
     pub bundle_reset: bool,
@@ -270,6 +272,18 @@ pub fn build(game: &Game, dirs: &Dirs, profile: &Profile, mods: &[Mod]) -> Resul
         }
     }
 
+    // Game files once written through a hardlink (`guard`): real copies.
+    for rel in crate::guard::copied(dirs) {
+        let original = game.dir.join(&rel);
+        if overrides.contains_key(&rel) || !original.is_file() {
+            continue;
+        }
+        replace_with(&inst.join(&rel), &guard, |p| {
+            std::fs::copy(&original, p).with_context(|| format!("Couldn't copy {}", original.display()))?;
+            Ok(())
+        })?;
+        report.copied += 1;
+    }
     replace_with(&inst.join(STEAM_APPID_FILE), &guard, |p| Ok(std::fs::write(p, crate::game::APP_ID)?))?;
     for (rel, (_, source)) in &plan.files {
         replace_with(&inst.join(rel), &guard, |p| {
@@ -797,6 +811,32 @@ mod tests {
         build(&game, &dirs, &profile(&["day"]), &mods).unwrap();
         assert_eq!(t.read(r"smm\instances\test\Survival\SmmImages\map_0.png"), "my map");
         assert_eq!(t.read(r"game\Data\Scripts\MenuGame.lua"), "vanilla menu", "original untouched");
+    }
+
+    #[test]
+    fn files_once_written_through_a_link_are_copied() {
+        let t = TestDir::new("copied");
+        let (game, dirs) = setup(&t);
+        let mods = crate::mods::list(&dirs.mods()).unwrap();
+        let inst = dirs.instance("test");
+        let survival = r"Survival\Scripts\game\SurvivalGame.lua";
+        let menu = r"Data\Scripts\MenuGame.lua";
+        build(&game, &dirs, &profile(&[]), &mods).unwrap();
+        assert!(same_file(&inst.join(survival), &game.dir.join(survival)).unwrap());
+
+        // `guard` found both changed after a session; one a mod replaces.
+        t.write(r"smm\copy-instead.json", r#"["Survival\\Scripts\\game\\SurvivalGame.lua", "Data\\Scripts\\MenuGame.lua", "..\\outside.txt"]"#);
+        let report = build(&game, &dirs, &profile(&["day"]), &mods).unwrap();
+        assert_eq!(report.copied, 1, "the mod's file stays the mod's");
+        assert!(!same_file(&inst.join(survival), &game.dir.join(survival)).unwrap(), "a copy, not a link");
+        assert_eq!(t.read(r"smm\instances\test\Survival\Scripts\game\SurvivalGame.lua"), "vanilla survival");
+        assert_eq!(t.read(r"smm\instances\test\Data\Scripts\MenuGame.lua"), "day menu");
+
+        // Switching the mod off: the original comes back as a copy too.
+        build(&game, &dirs, &profile(&[]), &mods).unwrap();
+        assert!(!same_file(&inst.join(menu), &game.dir.join(menu)).unwrap());
+        assert_eq!(t.read(r"smm\instances\test\Data\Scripts\MenuGame.lua"), "vanilla menu");
+        assert!(!t.path(r"smm\instances\outside.txt").exists());
     }
 
     #[test]

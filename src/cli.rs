@@ -159,6 +159,9 @@ pub fn run(args: &[String]) -> Result<()> {
             if report.cache_copied > 0 {
                 println!("Copied {} cache files", report.cache_copied);
             }
+            if report.copied > 0 {
+                println!("{} game files copied instead of linked (they were once changed through a link)", report.copied);
+            }
             println!("{} files from mods", report.overrides);
             if report.patched > 0 {
                 println!("{} files patched", report.patched);
@@ -219,7 +222,10 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         (Some("watch"), Some(name)) if args.len() == 3 => {
             let pid: u32 = args[2].parse().map_err(|_| anyhow::anyhow!("{USAGE}"))?;
+            // the game started just before this (launch::start)
+            let since = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
             crate::images::watch_game(&dirs.instance(name), pid);
+            check_install(&dirs, name, since);
             Ok(())
         }
         _ => bail!("{USAGE}"),
@@ -234,7 +240,36 @@ fn status(dirs: &Dirs) -> Result<()> {
     println!("Data:     {}", dirs.root.display());
     println!("Steam:    {}", if game::process_running("steam.exe") { "running" } else { "not running" });
     println!("Game running: {}", if game::process_running("ScrapMechanic.exe") { "yes" } else { "no" });
+    if let Some(r) = crate::guard::report(dirs) {
+        println!("Warning: while {} ran, {} files in the real game install changed:", r.profile, r.files.len());
+        for f in &r.files {
+            println!("  {}", f.display());
+        }
+        println!("{}", crate::guard::REPAIR);
+    }
     Ok(())
+}
+
+/// After a session: did anything change the real install (`guard`)? Logged
+/// to the instance's `Logs\smm-guard.log`.
+fn check_install(dirs: &Dirs, profile: &str, since: std::time::SystemTime) {
+    let line = match game::find() {
+        Ok(g) => match crate::guard::after_session(dirs, &g.dir, profile, since) {
+            Ok(files) if files.is_empty() => "the game closed; the real install is unchanged".to_owned(),
+            Ok(files) => {
+                let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                format!("the game closed; {} files in the real install changed: {}", files.len(), list.join(", "))
+            }
+            Err(e) => format!("couldn't check the real install: {e:#}"),
+        },
+        Err(e) => format!("couldn't find the game to check its install: {e:#}"),
+    };
+    use std::io::Write;
+    let dir = dirs.instance(profile).join("Logs");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("smm-guard.log")) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "[{secs}] {line}");
+    }
 }
 
 /// Game files `m` replaces that a game update changed (see `baseline`).
