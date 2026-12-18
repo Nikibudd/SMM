@@ -32,12 +32,24 @@ Early development. Proof of concept findings:
   copy (junctions from each instance): the game writes into it, and without
   it shaders fail to load. **Starting the game with an incomplete `Cache`
   made Steam mark the install as corrupt and repair it**, which reverts
-  hand-edited game files. `Logs` is written too, and the game creates icon
-  folders under `*/Gui/*Icons`.
+  hand-edited game files. `Logs` is written too. Checked on game 1.1
+  (#3): the game writes nothing else in its folder; files mods save while
+  playing (`sm.json.save`) are new files, so they don't touch a link.
 - Saves still live in `%APPDATA%\Axolot Games\Scrap Mechanic\User`, shared
   with the unmodded game.
 - Lua `print` doesn't reach the game log; `sm.log.info` does (from scripts
   the game actually loads from disk).
+
+## Guarding the real install
+
+A profile's game files are hardlinks to the Steam install: something that
+writes *into* one of them (a mod saving onto a file the game ships, a hand
+edit in `instances\`) would change Steam's copy. So after every session SMM
+checks the real install for files changed while the game ran (about a
+second; logged to the profile's `Logs\smm-guard.log`). If it finds some, the
+window says which (also `smm status`), with a button for Steam's "Verify
+integrity", and from then on builds copy those files into profiles instead
+of linking them (`copy-instead.json` in SMM's data folder).
 
 ## Game updates
 

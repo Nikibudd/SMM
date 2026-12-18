@@ -93,6 +93,8 @@ enum Dialog {
     Update,
     /// First start after an update: the version we came from.
     Updated(String),
+    /// Files in the real game install changed while the game ran (#3).
+    InstallChanged(crate::guard::Report),
 }
 
 enum Task {
@@ -528,6 +530,12 @@ impl App {
             self.last_poll = Instant::now();
             if !self.busy() {
                 self.refresh_game();
+            }
+            // `smm watch` checked the real install after the game closed
+            if self.dialog.is_none() && !self.game_running {
+                if let Some(r) = crate::guard::report(&self.dirs) {
+                    self.dialog = Some(Dialog::InstallChanged(r));
+                }
             }
         }
     }
@@ -1208,6 +1216,43 @@ impl App {
                         let w = ui.available_width();
                         if gold_button(ui, &self.skin, "OK", vec2(w.min(140.0), 44.0), true).clicked() || enter || esc {
                             keep = false;
+                        }
+                    }
+                    Dialog::InstallChanged(r) => {
+                        ui.label(spaced("GAME INSTALL CHANGED", 20.0, 2.0, TEXT));
+                        ui.add_space(12.0);
+                        let n = r.files.len();
+                        ui.label(
+                            RichText::new(format!(
+                                "While {} ran, {} in the real game install changed. Profiles link to these files, so something wrote through a link into Steam's copy.",
+                                r.profile,
+                                if n == 1 { "1 file".to_owned() } else { format!("{n} files") }
+                            ))
+                            .color(TEXT)
+                            .size(14.0),
+                        );
+                        ui.add_space(8.0);
+                        for f in r.files.iter().take(8) {
+                            ui.label(RichText::new(f.display().to_string()).color(MUTED).size(13.0).monospace());
+                        }
+                        if n > 8 {
+                            ui.label(RichText::new(format!("and {} more", n - 8)).color(MUTED).size(13.0));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(crate::guard::REPAIR).color(MUTED).size(13.0));
+                        ui.add_space(18.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if gold_button(ui, &self.skin, "OK", vec2(120.0, 44.0), true).clicked() || enter || esc {
+                                keep = false;
+                            }
+                            ui.add_space(8.0);
+                            if secondary_button(ui, &self.skin, "VERIFY IN STEAM", vec2(190.0, 40.0), true).clicked() {
+                                let _ = std::process::Command::new("explorer").arg("steam://validate/387990").spawn();
+                                keep = false;
+                            }
+                        });
+                        if !keep {
+                            crate::guard::dismiss(&self.dirs);
                         }
                     }
                     Dialog::NeededBy { profile, id, by, remove } => {
